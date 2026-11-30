@@ -6,7 +6,8 @@ default_to_workspace = false
 # Paths for excluded crates that depend on the C++ library
 CPP_LIB_DIR = "${CARGO_MAKE_WORKING_DIRECTORY}/cpp/install/lib"
 CPP_PKG_CONFIG = "${CPP_LIB_DIR}/pkgconfig"
-# Full RUSTFLAGS for benchmarks (includes fp-contract from .cargo/config.toml + target-cpu)
+# Benchmarks fuse multiply-adds and target the host CPU, as the C++ build does
+# with -march=native.
 BENCH_RUSTFLAGS = "-C llvm-args=-fp-contract=fast -C target-cpu=native"
 
 # ── Core Rust ──────────────────────────────────────────────
@@ -160,8 +161,8 @@ description = "Run 2400+ C++ test suite with Rust backend"
 dependencies = ["cpp-build-test"]
 script = '''
 cd cpp
-# Filter out RnnVadTest.LpResidualPipelineBitExactness — it uses near-zero
-# FP tolerance and is flaky across environments/compiler versions.
+# RnnVadTest.LpResidualPipelineBitExactness compares bit for bit, so it fails
+# when the compiler fuses different multiply-adds than the reference build.
 meson test -C builddir -v --print-errorlogs --timeout-multiplier 3 --test-args="--gtest_filter=-RnnVadTest.LpResidualPipelineBitExactness"
 '''
 
