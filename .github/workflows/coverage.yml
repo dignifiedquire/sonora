@@ -92,9 +92,13 @@ jobs:
           # Force-link the LLVM profiling runtime so __llvm_profile_runtime is
           # defined and the atexit handler writes .profraw files.
           export LDFLAGS="-Wl,--whole-archive $PROFILER_LIB -Wl,--no-whole-archive"
+          # The runner's gcc targets x86-64-v3, so it fuses multiply-adds by
+          # default. The bit-exact reference data was generated without FMA.
           meson setup builddir \
             -Dtests=enabled \
             -Drust-backend=true \
+            -Dc_args=-ffp-contract=off \
+            -Dcpp_args=-ffp-contract=off \
             -Dprefix=${{ github.workspace }}/install
           ninja -C builddir
       - name: Run C++ tests
