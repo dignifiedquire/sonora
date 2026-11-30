@@ -100,8 +100,63 @@ current desktop Chrome.
 - [x] Inventory every feature and config option of the latest upstream
       version against sonora, and mark each as ported, deliberately skipped
       or missing. See [PARITY.md](PARITY.md).
-- [ ] Fix the output deviations in PARITY.md, starting with the high-pass
-      filter band, and add C++ comparison tests strict enough to catch them.
+
+The next round fixes the deviations in PARITY.md, in the order below. Item
+numbers refer to its list of output deviations. Each fix comes with a C++
+comparison test strict enough to catch it.
+
+- [ ] Extend the C++ test shim with the maximum processing rate, analog mic
+      gain emulation, transparent mode and AGC2's adaptive digital
+      controller. Without the last one, the comparison tests never run the
+      RNN VAD.
+- [ ] High-pass filter band (item 1), in #65.
+- [ ] Transparent mode with stereo render (item 7), emulated mic gain
+      (item 6) and the noise suppression analysis flag (item 5).
+- [ ] Stereo noise suppression (item 2) and muted output (item 8). The
+      comparison needs stereo input with different, non-white content in
+      each channel.
+- [ ] PostFilter at a 48 kHz processing rate (item 4).
+- [ ] SIMD pffft (part of item 9). See the plan below.
+- [ ] Linear AEC output, the stream-state queries, `AnalyzeReverseStream`
+      and the C API fixes.
+- [ ] Adaptive capture mixing (item 3).
+
+### SIMD pffft
+
+The RNN VAD runs two 480-point and three 512-point FFTs per 10 ms frame.
+With the scalar pffft, they take about a tenth of the pipeline when AGC2's
+adaptive digital controller is on.
+
+pffft.c compiles one set of radix passes for both `float` and a 4-lane
+vector. About 500 more lines run only in the vector build: the real and
+complex pre- and post-processing, the reordering and the convolution.
+
+1. Make the Rust radix passes generic over a 4-lane type. Implement it for
+   `f32`, the current scalar path, and for SSE and NEON vectors.
+2. Port the vector-only code and its twiddle setup.
+3. Use SSE on x86 and x86_64 and NEON on aarch64, chosen at compile time.
+   Other targets keep the scalar path, as upstream does. 32-bit ARM stays
+   scalar while its NEON intrinsics are unstable in Rust.
+4. Keep the public API. The vector path needs real sizes divisible by 32
+   and complex sizes divisible by 16, as upstream's wrapper requires.
+   `Pffft::is_valid_fft_size` also accepts other sizes, such as a real 48,
+   and those keep the scalar path.
+
+Checks:
+
+- A new test in sonora-bench compares forward, backward and convolution
+  results with C++ pffft at sizes 480 and 512. Expect bit-exact results
+  where the C++ compiler does not fuse multiply-adds.
+- The scalar path's output does not change.
+- `pitch_search_within_tolerance` passes, and upstream's
+  `RnnVadProbabilityWithinTolerance` is ported. Its data, `samples.pcm` and
+  `vad_prob.dat`, is already in sonora-agc2 but unused.
+- The pipeline comparison runs with adaptive digital enabled.
+- Benchmarks on arm64 and x86_64 show the gain: `pffft/forward_512`, at 1.14
+  microseconds on Apple Silicon today, and a new pipeline benchmark with
+  adaptive digital enabled.
+
+Estimate: 3 to 5 days.
 
 ## How to repeat the check
 
