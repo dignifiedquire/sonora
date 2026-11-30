@@ -105,6 +105,8 @@ The next round fixes the deviations in PARITY.md, in the order below. Item
 numbers refer to its list of output deviations. Each fix comes with a C++
 comparison test strict enough to catch it.
 
+- [ ] Make the C++ comparisons able to fail, as phase 1 of
+      [TESTING.md](TESTING.md) describes.
 - [ ] Extend the C++ test shim with the maximum processing rate, analog mic
       gain emulation, transparent mode and AGC2's adaptive digital
       controller. Without the last one, the comparison tests never run the
@@ -120,6 +122,8 @@ comparison test strict enough to catch it.
 - [ ] Linear AEC output, the stream-state queries, `AnalyzeReverseStream`
       and the C API fixes.
 - [ ] Adaptive capture mixing (item 3).
+- [ ] Give every part a ported or direct test, as phases 2 to 4 of
+      [TESTING.md](TESTING.md) describe.
 
 ### SIMD pffft
 
