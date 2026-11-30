@@ -56,6 +56,13 @@ adaptive capture mixing.
 `cpp/` lacks only the fixed-point fixes from M158 and M159, which the Rust port
 does not use.
 
+Since M154, desktop Chrome (Windows, macOS and Linux) turns on AEC3's neural
+residual echo estimator by default. Chrome downloads its model from Google
+through Optimization Guide, and no license for the model is published. The
+WebRTC library leaves the estimator off, and sonora does not port it. Sonora's
+echo cancellation therefore matches WebRTC's default and Chrome up to M153, not
+current desktop Chrome.
+
 ## Open items
 
 1. Decide on adaptive capture mixing for stereo AEC (M160).
@@ -106,3 +113,6 @@ Chromium's schedule maps milestones to WebRTC branches and dates:
 
 - https://chromiumdash.appspot.com/fetch_milestones?only_branched=true
 - https://chromiumdash.appspot.com/fetch_milestone_schedule?mstone=160
+
+Chrome's default for the neural residual echo estimator is
+`kWebRtcAudioNeuralResidualEchoEstimation` in `media/base/media_switches.cc`.
