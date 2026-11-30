@@ -428,6 +428,7 @@ mod tests {
         let mut fb = FftBuffer::new(num_partitions, num_channels);
 
         // Fill FFT buffer with simple test data.
+        #[allow(clippy::needless_range_loop, reason = "index used in arithmetic")]
         for p in 0..num_partitions {
             for ch in 0..num_channels {
                 for k in 0..FFT_LENGTH_BY_2_PLUS_1 {

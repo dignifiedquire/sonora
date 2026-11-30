@@ -101,8 +101,7 @@ fn echo_generating_power(
         let mut k = idx_start;
         while k != idx_stop {
             let mut render_power = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
-            for ch in 0..num_render_channels {
-                let channel_power = &spectrum_buffer.buffer[k][ch];
+            for channel_power in spectrum_buffer.buffer[k].iter().take(num_render_channels) {
                 for (rp_j, &cp_j) in render_power.iter_mut().zip(channel_power.iter()) {
                     *rp_j += cp_j;
                 }
