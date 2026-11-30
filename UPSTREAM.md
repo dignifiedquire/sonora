@@ -49,9 +49,10 @@ any release branch since M145 is M158's neural echo estimator fix.
 
 ## Status
 
-For the code sonora ports, at default settings, sonora matches M159. M160 is
-the first release whose default output differs from sonora's, because of the
-adaptive capture mixing.
+No upstream change from M146 to M159 alters the default output of the code
+sonora ports. M160 is the first release that does, because of the adaptive
+capture mixing. Sonora also deviates from upstream in ways that already applied
+at M145. [PARITY.md](PARITY.md) lists them.
 
 `cpp/` lacks only the fixed-point fixes from M158 and M159, which the Rust port
 does not use.
@@ -96,9 +97,11 @@ current desktop Chrome.
 
 ## Next
 
-- [ ] Inventory every feature and config option of the latest upstream
+- [x] Inventory every feature and config option of the latest upstream
       version against sonora, and mark each as ported, deliberately skipped
-      or missing.
+      or missing. See [PARITY.md](PARITY.md).
+- [ ] Fix the output deviations in PARITY.md, starting with the high-pass
+      filter band, and add C++ comparison tests strict enough to catch them.
 
 ## How to repeat the check
 
