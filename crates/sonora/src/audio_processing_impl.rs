@@ -506,11 +506,7 @@ impl AudioProcessingImpl {
         let capture_buffer = self.capture.capture_audio.as_mut().unwrap();
 
         // Phase 1: Full-band high-pass filter (before splitting).
-        if self
-            .config
-            .high_pass_filter
-            .as_ref()
-            .is_some_and(|hpf| hpf.apply_in_full_band)
+        if hpf_runs_in_full_band(&self.config)
             && let Some(hpf) = &mut self.submodules.high_pass_filter
         {
             hpf.process(capture_buffer, false);
@@ -600,11 +596,7 @@ impl AudioProcessingImpl {
         }
 
         // Phase 5: Split-band high-pass filter.
-        if !self
-            .config
-            .high_pass_filter
-            .as_ref()
-            .is_some_and(|hpf| hpf.apply_in_full_band)
+        if !hpf_runs_in_full_band(&self.config)
             && let Some(hpf) = &mut self.submodules.high_pass_filter
         {
             let capture_buffer = self.capture.capture_audio.as_mut().unwrap();
@@ -1274,11 +1266,7 @@ impl AudioProcessingImpl {
             .as_ref()
             .is_some_and(|ec| ec.enforce_high_pass_filtering);
         if self.submodule_states.high_pass_filtering_required() || hpf_needed_by_aec {
-            let use_full_band = self
-                .config
-                .high_pass_filter
-                .as_ref()
-                .is_some_and(|hpf| hpf.apply_in_full_band);
+            let use_full_band = hpf_runs_in_full_band(&self.config);
             let rate = if use_full_band {
                 self.proc_fullband_sample_rate_hz() as i32
             } else {
@@ -1530,6 +1518,15 @@ fn map_ns_level(level: NoiseSuppressionLevel) -> SuppressionLevel {
 /// Multi-band splitting is only meaningful above the band-split rate (16 kHz).
 fn sample_rate_supports_multi_band(sample_rate_hz: u32) -> bool {
     sample_rate_hz > BAND_SPLIT_RATE as u32
+}
+
+// Echo cancellation and noise suppression create the filter even when it is
+// unset. Upstream then filters the full band, its default.
+fn hpf_runs_in_full_band(config: &Config) -> bool {
+    config
+        .high_pass_filter
+        .as_ref()
+        .is_none_or(|hpf| hpf.apply_in_full_band)
 }
 
 #[cfg(test)]
