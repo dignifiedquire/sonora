@@ -28,6 +28,21 @@ pub enum SimdBackend {
 }
 
 impl SimdBackend {
+    /// The variants are public, so safe code can name `Avx2` or `Sse2` without
+    /// going through [`detect_backend()`]. Fall back to a supported backend
+    /// instead of calling `#[target_feature]` code the CPU lacks (UB).
+    /// The feature checks are cached atomics (`cpufeatures`).
+    #[inline(always)]
+    fn checked(self) -> Self {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        match self {
+            Self::Avx2 if !has_avx2_fma::get() => return detect_backend(),
+            Self::Sse2 if !has_sse2::get() => return Self::Scalar,
+            _ => {}
+        }
+        self
+    }
+
     /// Returns the name of this backend.
     pub fn name(self) -> &'static str {
         match self {
@@ -45,14 +60,14 @@ impl SimdBackend {
     ///
     /// `a` and `b` must have the same length. Returns `sum of a[i]*b[i]`.
     pub fn dot_product(self, a: &[f32], b: &[f32]) -> f32 {
-        debug_assert_eq!(a.len(), b.len());
-        match self {
+        assert_eq!(a.len(), b.len());
+        match self.checked() {
             Self::Scalar => fallback::dot_product(a, b),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: checked() only keeps Sse2 when the CPU reports sse2.
             Self::Sse2 => unsafe { sse2::dot_product(a, b) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: checked() only keeps Avx2 when the CPU reports avx2+fma.
             Self::Avx2 => unsafe { avx2::dot_product(a, b) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is always available on aarch64.
@@ -65,15 +80,15 @@ impl SimdBackend {
     /// Returns (dot(input, k1), dot(input, k2)). All slices must have the
     /// same length.
     pub fn dual_dot_product(self, input: &[f32], k1: &[f32], k2: &[f32]) -> (f32, f32) {
-        debug_assert_eq!(input.len(), k1.len());
-        debug_assert_eq!(input.len(), k2.len());
-        match self {
+        assert_eq!(input.len(), k1.len());
+        assert_eq!(input.len(), k2.len());
+        match self.checked() {
             Self::Scalar => fallback::dual_dot_product(input, k1, k2),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: checked() only keeps Sse2 when the CPU reports sse2.
             Self::Sse2 => unsafe { sse2::dual_dot_product(input, k1, k2) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: checked() only keeps Avx2 when the CPU reports avx2+fma.
             Self::Avx2 => unsafe { avx2::dual_dot_product(input, k1, k2) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is always available on aarch64.
@@ -97,17 +112,17 @@ impl SimdBackend {
         k2: &[f32],
         kernel_interpolation_factor: f64,
     ) -> f32 {
-        debug_assert_eq!(input.len(), k1.len());
-        debug_assert_eq!(input.len(), k2.len());
-        match self {
+        assert_eq!(input.len(), k1.len());
+        assert_eq!(input.len(), k2.len());
+        match self.checked() {
             Self::Scalar => fallback::convolve_sinc(input, k1, k2, kernel_interpolation_factor),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: checked() only keeps Sse2 when the CPU reports sse2.
             Self::Sse2 => unsafe {
                 sse2::convolve_sinc(input, k1, k2, kernel_interpolation_factor)
             },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: checked() only keeps Avx2 when the CPU reports avx2+fma.
             Self::Avx2 => unsafe {
                 avx2::convolve_sinc(input, k1, k2, kernel_interpolation_factor)
             },
@@ -123,15 +138,15 @@ impl SimdBackend {
     ///
     /// `acc`, `a`, and `b` must have the same length.
     pub fn multiply_accumulate(self, acc: &mut [f32], a: &[f32], b: &[f32]) {
-        debug_assert_eq!(acc.len(), a.len());
-        debug_assert_eq!(acc.len(), b.len());
-        match self {
+        assert_eq!(acc.len(), a.len());
+        assert_eq!(acc.len(), b.len());
+        match self.checked() {
             Self::Scalar => fallback::multiply_accumulate(acc, a, b),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: checked() only keeps Sse2 when the CPU reports sse2.
             Self::Sse2 => unsafe { sse2::multiply_accumulate(acc, a, b) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: checked() only keeps Avx2 when the CPU reports avx2+fma.
             Self::Avx2 => unsafe { avx2::multiply_accumulate(acc, a, b) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is always available on aarch64.
@@ -141,13 +156,13 @@ impl SimdBackend {
 
     /// Compute the sum of all elements in a slice.
     pub fn sum(self, x: &[f32]) -> f32 {
-        match self {
+        match self.checked() {
             Self::Scalar => fallback::sum(x),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: checked() only keeps Sse2 when the CPU reports sse2.
             Self::Sse2 => unsafe { sse2::sum(x) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: checked() only keeps Avx2 when the CPU reports avx2+fma.
             Self::Avx2 => unsafe { avx2::sum(x) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is always available on aarch64.
@@ -157,7 +172,7 @@ impl SimdBackend {
 
     /// Elementwise square root: `x[i] = sqrt(x[i])`
     pub fn elementwise_sqrt(self, x: &mut [f32]) {
-        match self {
+        match self.checked() {
             Self::Scalar => fallback::elementwise_sqrt(x),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Self::Sse2 => unsafe { sse2::elementwise_sqrt(x) },
@@ -172,9 +187,9 @@ impl SimdBackend {
     ///
     /// `x`, `y`, and `z` must have the same length.
     pub fn elementwise_multiply(self, x: &[f32], y: &[f32], z: &mut [f32]) {
-        debug_assert_eq!(x.len(), y.len());
-        debug_assert_eq!(x.len(), z.len());
-        match self {
+        assert_eq!(x.len(), y.len());
+        assert_eq!(x.len(), z.len());
+        match self.checked() {
             Self::Scalar => fallback::elementwise_multiply(x, y, z),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Self::Sse2 => unsafe { sse2::elementwise_multiply(x, y, z) },
@@ -189,8 +204,8 @@ impl SimdBackend {
     ///
     /// `x` and `z` must have the same length.
     pub fn elementwise_accumulate(self, x: &[f32], z: &mut [f32]) {
-        debug_assert_eq!(x.len(), z.len());
-        match self {
+        assert_eq!(x.len(), z.len());
+        match self.checked() {
             Self::Scalar => fallback::elementwise_accumulate(x, z),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Self::Sse2 => unsafe { sse2::elementwise_accumulate(x, z) },
@@ -205,9 +220,9 @@ impl SimdBackend {
     ///
     /// `re`, `im`, and `out` must have the same length.
     pub fn power_spectrum(self, re: &[f32], im: &[f32], out: &mut [f32]) {
-        debug_assert_eq!(re.len(), im.len());
-        debug_assert_eq!(re.len(), out.len());
-        match self {
+        assert_eq!(re.len(), im.len());
+        assert_eq!(re.len(), out.len());
+        match self.checked() {
             Self::Scalar => fallback::power_spectrum(re, im, out),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Self::Sse2 => unsafe { sse2::power_spectrum(re, im, out) },
@@ -222,9 +237,9 @@ impl SimdBackend {
     ///
     /// `a`, `b`, and `out` must have the same length.
     pub fn elementwise_min(self, a: &[f32], b: &[f32], out: &mut [f32]) {
-        debug_assert_eq!(a.len(), b.len());
-        debug_assert_eq!(a.len(), out.len());
-        match self {
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.len(), out.len());
+        match self.checked() {
             Self::Scalar => fallback::elementwise_min(a, b, out),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Self::Sse2 => unsafe { sse2::elementwise_min(a, b, out) },
@@ -239,9 +254,9 @@ impl SimdBackend {
     ///
     /// `a`, `b`, and `out` must have the same length.
     pub fn elementwise_max(self, a: &[f32], b: &[f32], out: &mut [f32]) {
-        debug_assert_eq!(a.len(), b.len());
-        debug_assert_eq!(a.len(), out.len());
-        match self {
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.len(), out.len());
+        match self.checked() {
             Self::Scalar => fallback::elementwise_max(a, b, out),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Self::Sse2 => unsafe { sse2::elementwise_max(a, b, out) },
@@ -266,12 +281,12 @@ impl SimdBackend {
         acc_re: &mut [f32],
         acc_im: &mut [f32],
     ) {
-        debug_assert_eq!(x_re.len(), x_im.len());
-        debug_assert_eq!(x_re.len(), h_re.len());
-        debug_assert_eq!(x_re.len(), h_im.len());
-        debug_assert_eq!(x_re.len(), acc_re.len());
-        debug_assert_eq!(x_re.len(), acc_im.len());
-        match self {
+        assert_eq!(x_re.len(), x_im.len());
+        assert_eq!(x_re.len(), h_re.len());
+        assert_eq!(x_re.len(), h_im.len());
+        assert_eq!(x_re.len(), acc_re.len());
+        assert_eq!(x_re.len(), acc_im.len());
+        match self.checked() {
             Self::Scalar => {
                 fallback::complex_multiply_accumulate(x_re, x_im, h_re, h_im, acc_re, acc_im);
             }
@@ -303,12 +318,12 @@ impl SimdBackend {
         acc_re: &mut [f32],
         acc_im: &mut [f32],
     ) {
-        debug_assert_eq!(x_re.len(), x_im.len());
-        debug_assert_eq!(x_re.len(), h_re.len());
-        debug_assert_eq!(x_re.len(), h_im.len());
-        debug_assert_eq!(x_re.len(), acc_re.len());
-        debug_assert_eq!(x_re.len(), acc_im.len());
-        match self {
+        assert_eq!(x_re.len(), x_im.len());
+        assert_eq!(x_re.len(), h_re.len());
+        assert_eq!(x_re.len(), h_im.len());
+        assert_eq!(x_re.len(), acc_re.len());
+        assert_eq!(x_re.len(), acc_im.len());
+        match self.checked() {
             Self::Scalar => {
                 fallback::complex_multiply_accumulate_standard(
                     x_re, x_im, h_re, h_im, acc_re, acc_im,
@@ -958,6 +973,39 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // Length checks must hold in release builds too: the SIMD kernels take the
+    // loop bound from one slice and read/write the others through raw pointers.
+    #[test]
+    #[should_panic]
+    fn mismatched_lengths_panic_instead_of_reading_out_of_bounds() {
+        let a = vec![1.0f32; 16];
+        let b = vec![1.0f32; 1];
+        let _ = detect_backend().dot_product(&a, &b);
+    }
+
+    #[test]
+    #[should_panic]
+    fn mismatched_accumulator_panics_instead_of_writing_out_of_bounds() {
+        let x = vec![1.0f32; 16];
+        let mut acc_re = vec![0.0f32; 16];
+        let mut acc_im = vec![0.0f32; 1];
+        detect_backend().complex_multiply_accumulate(&x, &x, &x, &x, &mut acc_re, &mut acc_im);
+    }
+
+    // Every variant is nameable from safe code, including ones the CPU lacks.
+    #[test]
+    fn every_variant_is_safe_to_call() {
+        let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let mut all = vec![SimdBackend::Scalar];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        all.extend([SimdBackend::Sse2, SimdBackend::Avx2]);
+        #[cfg(target_arch = "aarch64")]
+        all.push(SimdBackend::Neon);
+        for b in all {
+            assert!((b.dot_product(&a, &a) - 285.0).abs() < 1e-3, "{}", b.name());
         }
     }
 }
