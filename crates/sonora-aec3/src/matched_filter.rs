@@ -150,9 +150,9 @@ pub(crate) fn matched_filter_core_dispatch(
 ) {
     match backend {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        SimdBackend::Avx2 => {
+        SimdBackend::Avx2 { .. } => {
             if compute_accumulated_error {
-                // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma.
+                // SAFETY: only detection creates SimdBackend::Avx2.
                 unsafe {
                     avx2::matched_filter_core_accumulated_error(
                         x_start_index,
@@ -168,7 +168,7 @@ pub(crate) fn matched_filter_core_dispatch(
                     );
                 }
             } else {
-                // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma.
+                // SAFETY: only detection creates SimdBackend::Avx2.
                 unsafe {
                     avx2::matched_filter_core(
                         x_start_index,
@@ -184,9 +184,9 @@ pub(crate) fn matched_filter_core_dispatch(
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        SimdBackend::Sse2 => {
+        SimdBackend::Sse2 { .. } => {
             if compute_accumulated_error {
-                // SAFETY: detect_backend() only returns Sse2 after confirming sse2.
+                // SAFETY: only detection creates SimdBackend::Sse2.
                 unsafe {
                     sse2::matched_filter_core_accumulated_error(
                         x_start_index,
@@ -202,7 +202,7 @@ pub(crate) fn matched_filter_core_dispatch(
                     );
                 }
             } else {
-                // SAFETY: detect_backend() only returns Sse2 after confirming sse2.
+                // SAFETY: only detection creates SimdBackend::Sse2.
                 unsafe {
                     sse2::matched_filter_core(
                         x_start_index,

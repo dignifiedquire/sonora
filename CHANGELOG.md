@@ -6,6 +6,10 @@
 
 - High-pass filter: with echo cancellation or noise suppression enabled and `high_pass_filter` unset, the filter they require now runs on the full band, as upstream. It ran only on the lowest split band, so output at 32 and 48 kHz changes and now matches C++. In the 48 kHz echo cancellation comparison the largest difference from C++ drops from 0.16 to 3e-5.
 
+### Breaking changes
+
+- `sonora-simd`: safe code could reach undefined behaviour in release builds through `SimdBackend` (#68, reported by Vlad George Iftode). The methods that take several slices are now `unsafe fn`, because their slices must have equal lengths; C++ checks that only in debug builds as well. `SimdBackend::Sse2` and `SimdBackend::Avx2` are now `#[non_exhaustive]`, so only `detect_backend()` and `available_backends()` create them, and code outside the crate matches them as `SimdBackend::Avx2 { .. }`. The generated code does not change.
+
 ## 0.3.0
 
 The port now tracks M145 plus 15 later upstream WebRTC changes, up to M156. `cpp/NEWS` lists them. Three of them (multi-channel defaults, shared comfort noise, joint coarse/refined filter choice) were already in 0.2.0.

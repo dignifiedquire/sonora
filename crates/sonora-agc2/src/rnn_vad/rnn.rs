@@ -13,6 +13,8 @@ use super::weights::{
 };
 use sonora_simd::SimdBackend;
 
+const _: () = assert!(size_of::<FeatureVector>() == INPUT_LAYER_INPUT_SIZE * size_of::<f32>());
+
 /// Recurrent network with hard-coded architecture and weights for VAD.
 ///
 /// Architecture: FC(42→24, tanh) → GRU(24→24) → FC(24→1, sigmoid)
@@ -78,9 +80,13 @@ impl RnnVad {
             self.reset();
             return 0.0;
         }
-        self.input.compute_output(feature_vector.as_slice());
-        self.hidden.compute_output(self.input.output());
-        self.output.compute_output(self.hidden.output());
+        // SAFETY: `new` sizes each layer's input to the previous layer's output,
+        // and the feature vector holds INPUT_LAYER_INPUT_SIZE values.
+        unsafe {
+            self.input.compute_output(feature_vector.as_slice());
+            self.hidden.compute_output(self.input.output());
+            self.output.compute_output(self.hidden.output());
+        }
         debug_assert_eq!(self.output.size(), 1);
         self.output.output()[0]
     }
