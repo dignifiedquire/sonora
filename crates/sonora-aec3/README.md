@@ -24,11 +24,14 @@ network (`NeuralResidualEchoEstimator`, "ML-REE"). This crate does not port it:
   default implementation out of ordinary targets.
 - It runs inference with TensorFlow Lite, a C++ library, and needs a trained
   model. The WebRTC repository contains only a no-op model for testing.
+- Chrome turns it on by default on Windows, macOS and Linux since M154, with a
+  model it downloads from Google at runtime. No license for that model is
+  published.
 - The C++ reference that sonora is validated against (PulseAudio's
   webrtc-audio-processing packaging) does not build it either.
 
 Without it, AEC3 behaves like upstream AEC3 with no estimator injected, which
-is upstream's default. Upstream switches the suppressor configuration when the
+is upstream's default and what Chrome did up to M153. Upstream switches the suppressor configuration when the
 estimator turns on or off. Only the receiving side of that switch is ported:
 the suppression gain can apply a new configuration, but the echo remover
 always passes the fixed `suppressor` configuration and reports no change, so
