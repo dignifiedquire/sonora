@@ -29,9 +29,9 @@ use sonora_bench::comparison::compare_f32;
 /// differences across frames, reaching ~1e-5 after 20 frames at 48 kHz.
 const COMPONENT_TOL: f32 = 5e-5;
 
-/// Full-pipeline tolerance. Small per-sample differences compound through
-/// multi-band splitting, EC, and NS at 48 kHz.
-const PIPELINE_TOL: f32 = 0.2;
+/// Full-pipeline tolerance. The Rust/C++ max diff is at most 3e-5 on macOS
+/// arm64. High-pass filtering the wrong band raises it to 0.04-0.16 at 48 kHz.
+const PIPELINE_TOL: f32 = 1e-3;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -423,13 +423,12 @@ const STEREO_ECHO_FRAMES: usize = 500;
 /// Echo path delay in samples (10 ms at 48 kHz).
 const ECHO_DELAY: usize = 480;
 
-/// Tolerance for `stereo_echo_pipeline_matches_cpp`, set from measurements
-/// instead of `PIPELINE_TOL`. The Rust/C++ max diff is 0.0050 (L) and 0.0056
-/// (R) on macOS arm64 and on x86_64 Linux (GCC, `-march=native`). With Rust
+/// Tolerance for `stereo_echo_pipeline_matches_cpp`, set from measurements on
+/// macOS arm64. The Rust/C++ max diff is 3.6e-4 (L) and 4.6e-4 (R).
+/// High-pass filtering the wrong band raises it to 0.0050 and 0.0056. Rust
 /// render downmixed to mono (`multi_channel_render: false`, the default before
-/// upstream 7c388cbabb) it grows to 0.055 (L) and 0.046 (R) on both, which
-/// `PIPELINE_TOL` (0.2) would accept.
-const STEREO_ECHO_TOL: f32 = 0.02;
+/// upstream 7c388cbabb) raises it to 0.055 and 0.046.
+const STEREO_ECHO_TOL: f32 = 2e-3;
 
 /// Deterministic white noise in `[-amp, amp)` from a 32-bit LCG. Different
 /// seeds give uncorrelated channels.
