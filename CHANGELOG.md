@@ -5,6 +5,7 @@
 ### Behaviour changes
 
 - High-pass filter: with echo cancellation or noise suppression enabled and `high_pass_filter` unset, the filter they require now runs on the full band, as upstream. It ran only on the lowest split band, so output at 32 and 48 kHz changes and now matches C++. In the 48 kHz echo cancellation comparison the largest difference from C++ drops from 0.16 to 3e-5.
+- AGC2: the RNN voice activity detector smooths its log spectrum as upstream does, letting the smoothing floor fall by 1.5 per band. The floor never fell before, so the cepstral features came out nearly flat and speech probabilities differed from upstream's reference by up to 0.67. They now match it within 1.2e-6. This changes the output whenever `adaptive_digital` or `input_volume_controller` is enabled: with adaptive digital at 16 kHz, the applied gain differed from C++ by up to 0.7 dB.
 
 ## 0.3.0
 
