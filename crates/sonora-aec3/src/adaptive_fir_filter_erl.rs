@@ -20,7 +20,10 @@ pub(crate) fn compute_erl(
     erl.fill(0.0);
     for h2_j in h2 {
         // Vectorized: elementwise accumulate for bins [0..64]
-        backend.elementwise_accumulate(&h2_j[..FFT_LENGTH_BY_2], &mut erl[..FFT_LENGTH_BY_2]);
+        // SAFETY: both slices are FFT_LENGTH_BY_2 long.
+        unsafe {
+            backend.elementwise_accumulate(&h2_j[..FFT_LENGTH_BY_2], &mut erl[..FFT_LENGTH_BY_2]);
+        }
         // Scalar tail: bin 64 (Nyquist)
         erl[FFT_LENGTH_BY_2] += h2_j[FFT_LENGTH_BY_2];
     }
