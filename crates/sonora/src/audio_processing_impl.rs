@@ -656,8 +656,9 @@ impl AudioProcessingImpl {
             }
         }
 
-        // Process upper bands if multi-band (delay compensation + gain + clamp).
-        if !self.submodules.noise_suppressors.is_empty() {
+        // Process upper bands if multi-band (delay compensation + gain + clamp),
+        // only when capture output is used (matches C++ `NoiseSuppressor::Process`).
+        if self.capture.capture_output_used && !self.submodules.noise_suppressors.is_empty() {
             let num_bands = self.capture.capture_audio.as_ref().unwrap().num_bands();
             if num_bands > 1 {
                 // Aggregate upper band gain across channels (take minimum).
@@ -953,6 +954,9 @@ impl AudioProcessingImpl {
                     self.capture.capture_output_used = value;
                     if let Some(ec) = &mut self.submodules.echo_controller {
                         ec.set_capture_output_usage(value);
+                    }
+                    for ns in &mut self.submodules.noise_suppressors {
+                        ns.set_capture_output_usage(value);
                     }
                     if let Some(gc2) = &mut self.submodules.gain_controller2 {
                         gc2.set_capture_output_used(value);
@@ -1351,9 +1355,9 @@ impl AudioProcessingImpl {
         };
 
         for _ in 0..num_channels {
-            self.submodules
-                .noise_suppressors
-                .push(NoiseSuppressor::new_with_bands(ns_config, num_bands));
+            let mut ns = NoiseSuppressor::new_with_bands(ns_config, num_bands);
+            ns.set_capture_output_usage(self.capture.capture_output_used);
+            self.submodules.noise_suppressors.push(ns);
         }
     }
 
@@ -1669,5 +1673,41 @@ mod tests {
         apm.initialize_with_config(config);
         assert!(apm.capture.capture_audio.is_some());
         assert!(apm.render.render_audio.is_some());
+    }
+
+    #[test]
+    fn noise_suppressor_skips_filtering_when_capture_output_unused() {
+        use std::array;
+        use std::f32::consts::PI;
+
+        use crate::config::HighPassFilter as HighPassFilterConfig;
+
+        let stream = StreamConfig::new(16000, 1);
+        let mut apm_ns = AudioProcessingImpl::with_config(Config {
+            high_pass_filter: Some(HighPassFilterConfig::default()),
+            noise_suppression: Some(NoiseSuppression::default()),
+            ..Default::default()
+        });
+        let mut apm_hpf = AudioProcessingImpl::with_config(Config {
+            high_pass_filter: Some(HighPassFilterConfig::default()),
+            ..Default::default()
+        });
+
+        apm_ns.set_runtime_setting(RuntimeSetting::CaptureOutputUsed(false));
+        apm_hpf.set_runtime_setting(RuntimeSetting::CaptureOutputUsed(false));
+
+        let src: [f32; 160] =
+            array::from_fn(|i| 0.3 * (2.0 * PI * 440.0 * (i as f32) / 16000.0).sin());
+        let mut out_ns = [0.0f32; 160];
+        let mut out_hpf = [0.0f32; 160];
+
+        for frame_idx in 0..15 {
+            apm_ns.process_stream(&[&src], &stream, &stream, &mut [&mut out_ns]);
+            apm_hpf.process_stream(&[&src], &stream, &stream, &mut [&mut out_hpf]);
+            assert_eq!(
+                out_ns, out_hpf,
+                "muted frame {frame_idx} should not be filtered by noise suppressor"
+            );
+        }
     }
 }
