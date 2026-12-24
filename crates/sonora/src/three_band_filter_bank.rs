@@ -5,7 +5,7 @@
 //!
 //! Ported from `modules/audio_processing/three_band_filter_bank.h/cc`.
 
-use sonora_simd::NATIVE_FMA;
+use sonora_simd::{NATIVE_FMA, SimdBackend, detect_backend};
 
 const SQRT_3: f32 = 1.732_050_8;
 
@@ -192,6 +192,23 @@ impl ThreeBandFilterBank {
         input: &[f32; FULL_BAND_SIZE],
         output: &mut [[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
     ) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if detect_backend() == SimdBackend::Avx2 {
+            // SAFETY: `detect_backend() == SimdBackend::Avx2` confirms AVX2 and FMA support.
+            unsafe {
+                avx2::analysis::<FMA>(&mut self.state_analysis, input, output);
+            }
+            return;
+        }
+        self.analysis_scalar::<FMA>(input, output);
+    }
+
+    #[inline(always)]
+    fn analysis_scalar<const FMA: bool>(
+        &mut self,
+        input: &[f32; FULL_BAND_SIZE],
+        output: &mut [[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+    ) {
         // Initialize output to zero.
         for band in output.iter_mut() {
             band.fill(0.0);
@@ -261,6 +278,23 @@ impl ThreeBandFilterBank {
         input: &[[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
         output: &mut [f32; FULL_BAND_SIZE],
     ) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if detect_backend() == SimdBackend::Avx2 {
+            // SAFETY: `detect_backend() == SimdBackend::Avx2` confirms AVX2 and FMA support.
+            unsafe {
+                avx2::synthesis::<FMA>(&mut self.state_synthesis, input, output);
+            }
+            return;
+        }
+        self.synthesis_scalar::<FMA>(input, output);
+    }
+
+    #[inline(always)]
+    fn synthesis_scalar<const FMA: bool>(
+        &mut self,
+        input: &[[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+        output: &mut [f32; FULL_BAND_SIZE],
+    ) {
         output.fill(0.0);
 
         for upsampling_index in 0..SUB_SAMPLING {
@@ -307,6 +341,353 @@ impl ThreeBandFilterBank {
                         upsampling_scaling * out_subsampled[k];
                 }
             }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{
+        __m256, _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{
+        __m256, _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+
+    use super::{
+        DCT_MODULATION, FILTER_COEFFS, FILTER_SIZE, FULL_BAND_SIZE, MEMORY_SIZE, NUM_BANDS,
+        NUM_NON_ZERO_FILTERS, SPLIT_BAND_SIZE, STRIDE, STRIDE_LOG2, SUB_SAMPLING,
+    };
+
+    const HEAD_SIZE: usize = FILTER_SIZE * STRIDE; // 16
+
+    #[inline(always)]
+    fn filter_head<const FMA: bool>(
+        filter: &[f32; FILTER_SIZE],
+        input: &[f32; SPLIT_BAND_SIZE],
+        in_shift: usize,
+        state: &[f32; MEMORY_SIZE],
+    ) -> [f32; HEAD_SIZE] {
+        let mut head = [0.0f32; HEAD_SIZE];
+        let f0 = filter[0];
+        let f1 = filter[1];
+        let f2 = filter[2];
+        let f3 = filter[3];
+
+        // Part 1: samples that depend entirely on state (0..in_shift).
+        #[allow(clippy::needless_range_loop, reason = "index used in arithmetic")]
+        for k in 0..in_shift {
+            let j = MEMORY_SIZE + k - in_shift;
+            head[k] = if FMA {
+                f0.mul_add(
+                    state[j],
+                    f1.mul_add(
+                        state[j - STRIDE],
+                        f2.mul_add(state[j - 2 * STRIDE], f3 * state[j - 3 * STRIDE]),
+                    ),
+                )
+            } else {
+                f0 * state[j]
+                    + f1 * state[j - STRIDE]
+                    + f2 * state[j - 2 * STRIDE]
+                    + f3 * state[j - 3 * STRIDE]
+            };
+        }
+
+        // Part 2: transition samples (partially from input, partially from state).
+        #[allow(clippy::needless_range_loop, reason = "index used in arithmetic")]
+        for k in in_shift..HEAD_SIZE {
+            let shift = k - in_shift;
+            let loop_limit = (1 + (shift >> STRIDE_LOG2)).min(FILTER_SIZE);
+            let mut acc = 0.0f32;
+
+            for i in 0..loop_limit {
+                acc += input[shift - i * STRIDE] * filter[i];
+            }
+
+            let j_base = MEMORY_SIZE + shift - loop_limit * STRIDE;
+            for i in loop_limit..FILTER_SIZE {
+                acc += state[j_base - (i - loop_limit) * STRIDE] * filter[i];
+            }
+            head[k] = acc;
+        }
+
+        head
+    }
+
+    /// Evaluates one 8-wide chunk of Part 3 of `filter_core`, preserving exact
+    /// IEEE-754 operation order for both `FMA = false` and `FMA = true`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline]
+    unsafe fn fir4_8<const FMA: bool>(
+        vf0: __m256,
+        vf1: __m256,
+        vf2: __m256,
+        vf3: __m256,
+        in_ptr: *const f32,
+        base: usize,
+    ) -> __m256 {
+        // SAFETY: Caller guarantees `base >= 3 * STRIDE` (12) and `base + 8 <= SPLIT_BAND_SIZE`.
+        unsafe {
+            let x0 = _mm256_loadu_ps(in_ptr.add(base));
+            let x1 = _mm256_loadu_ps(in_ptr.add(base - STRIDE));
+            let x2 = _mm256_loadu_ps(in_ptr.add(base - 2 * STRIDE));
+            let x3 = _mm256_loadu_ps(in_ptr.add(base - 3 * STRIDE));
+            if FMA {
+                let t3 = _mm256_mul_ps(vf3, x3);
+                let t2 = _mm256_fmadd_ps(vf2, x2, t3);
+                let t1 = _mm256_fmadd_ps(vf1, x1, t2);
+                _mm256_fmadd_ps(vf0, x0, t1)
+            } else {
+                let p0 = _mm256_mul_ps(vf0, x0);
+                let p1 = _mm256_mul_ps(vf1, x1);
+                let p2 = _mm256_mul_ps(vf2, x2);
+                let p3 = _mm256_mul_ps(vf3, x3);
+                _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(p0, p1), p2), p3)
+            }
+        }
+    }
+
+    /// Runs `filter_core` and accumulates the DCT-modulated output directly
+    /// into all 3 sub-bands without materializing a full 160-sample temporary.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn filter_and_accum_analysis<const FMA: bool>(
+        filter_index: usize,
+        in_shift: usize,
+        in_subsampled: &[f32; SPLIT_BAND_SIZE],
+        state: &mut [f32; MEMORY_SIZE],
+        output: &mut [[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+    ) {
+        let filter = &FILTER_COEFFS[filter_index];
+        let dct_mod = &DCT_MODULATION[filter_index];
+        let head = filter_head::<FMA>(filter, in_subsampled, in_shift, state);
+
+        // SAFETY: All pointer accesses stay within `[0..SPLIT_BAND_SIZE]` (160 = 20 * 8)
+        // and `head[0..16]` (2 * 8). `base = k - in_shift` satisfies `13 <= base <= 152`
+        // for `k in (16..160).step_by(8)` and `in_shift < 4`, so `base - 12 >= 1` and
+        // `base + 8 <= 160`.
+        unsafe {
+            let vm0 = _mm256_set1_ps(dct_mod[0]);
+            let vm1 = _mm256_set1_ps(dct_mod[1]);
+            let vm2 = _mm256_set1_ps(dct_mod[2]);
+
+            let b0_ptr = output[0].as_mut_ptr();
+            let b1_ptr = output[1].as_mut_ptr();
+            let b2_ptr = output[2].as_mut_ptr();
+            let head_ptr = head.as_ptr();
+
+            // Accumulate Parts 1 and 2 (16 samples = 2 x 8).
+            let mut k = 0usize;
+            while k < HEAD_SIZE {
+                let y = _mm256_loadu_ps(head_ptr.add(k));
+                let a0 = _mm256_add_ps(_mm256_loadu_ps(b0_ptr.add(k)), _mm256_mul_ps(vm0, y));
+                let a1 = _mm256_add_ps(_mm256_loadu_ps(b1_ptr.add(k)), _mm256_mul_ps(vm1, y));
+                let a2 = _mm256_add_ps(_mm256_loadu_ps(b2_ptr.add(k)), _mm256_mul_ps(vm2, y));
+                _mm256_storeu_ps(b0_ptr.add(k), a0);
+                _mm256_storeu_ps(b1_ptr.add(k), a1);
+                _mm256_storeu_ps(b2_ptr.add(k), a2);
+                k += 8;
+            }
+
+            // Part 3 fused with 3-band DCT modulation (144 samples = 18 x 8).
+            let vf0 = _mm256_set1_ps(filter[0]);
+            let vf1 = _mm256_set1_ps(filter[1]);
+            let vf2 = _mm256_set1_ps(filter[2]);
+            let vf3 = _mm256_set1_ps(filter[3]);
+            let in_ptr = in_subsampled.as_ptr();
+
+            while k < SPLIT_BAND_SIZE {
+                let y = fir4_8::<FMA>(vf0, vf1, vf2, vf3, in_ptr, k - in_shift);
+                let a0 = _mm256_add_ps(_mm256_loadu_ps(b0_ptr.add(k)), _mm256_mul_ps(vm0, y));
+                let a1 = _mm256_add_ps(_mm256_loadu_ps(b1_ptr.add(k)), _mm256_mul_ps(vm1, y));
+                let a2 = _mm256_add_ps(_mm256_loadu_ps(b2_ptr.add(k)), _mm256_mul_ps(vm2, y));
+                _mm256_storeu_ps(b0_ptr.add(k), a0);
+                _mm256_storeu_ps(b1_ptr.add(k), a1);
+                _mm256_storeu_ps(b2_ptr.add(k), a2);
+                k += 8;
+            }
+        }
+
+        state.copy_from_slice(&in_subsampled[SPLIT_BAND_SIZE - MEMORY_SIZE..]);
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn analysis<const FMA: bool>(
+        state_analysis: &mut [[f32; MEMORY_SIZE]; NUM_NON_ZERO_FILTERS],
+        input: &[f32; FULL_BAND_SIZE],
+        output: &mut [[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+    ) {
+        for band in output.iter_mut() {
+            band.fill(0.0);
+        }
+
+        // Single sequential pass deinterleaving `input` into the 3 downsampling phases.
+        let mut in_ds0 = [0.0f32; SPLIT_BAND_SIZE];
+        let mut in_ds1 = [0.0f32; SPLIT_BAND_SIZE];
+        let mut in_ds2 = [0.0f32; SPLIT_BAND_SIZE];
+        for (k, chunk) in input.as_chunks::<SUB_SAMPLING>().0.iter().enumerate() {
+            in_ds2[k] = chunk[0];
+            in_ds1[k] = chunk[1];
+            in_ds0[k] = chunk[2];
+        }
+
+        // SAFETY: Caller guarantees AVX2 + FMA; filter indices match upstream order
+        // (skipping zero filters at indices 3 and 9).
+        unsafe {
+            // ds = 0: filters 0 (shift 0), 5 (shift 2).
+            filter_and_accum_analysis::<FMA>(0, 0, &in_ds0, &mut state_analysis[0], output);
+            filter_and_accum_analysis::<FMA>(5, 2, &in_ds0, &mut state_analysis[5], output);
+
+            // ds = 1: filters 1 (shift 0), 3 (shift 1), 6 (shift 2), 8 (shift 3).
+            filter_and_accum_analysis::<FMA>(1, 0, &in_ds1, &mut state_analysis[1], output);
+            filter_and_accum_analysis::<FMA>(3, 1, &in_ds1, &mut state_analysis[3], output);
+            filter_and_accum_analysis::<FMA>(6, 2, &in_ds1, &mut state_analysis[6], output);
+            filter_and_accum_analysis::<FMA>(8, 3, &in_ds1, &mut state_analysis[8], output);
+
+            // ds = 2: filters 2 (shift 0), 4 (shift 1), 7 (shift 2), 9 (shift 3).
+            filter_and_accum_analysis::<FMA>(2, 0, &in_ds2, &mut state_analysis[2], output);
+            filter_and_accum_analysis::<FMA>(4, 1, &in_ds2, &mut state_analysis[4], output);
+            filter_and_accum_analysis::<FMA>(7, 2, &in_ds2, &mut state_analysis[7], output);
+            filter_and_accum_analysis::<FMA>(9, 3, &in_ds2, &mut state_analysis[9], output);
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn modulate_synthesis_input(
+        dct_mod: &[f32; NUM_BANDS],
+        input: &[[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+        dst: &mut [f32; SPLIT_BAND_SIZE],
+    ) {
+        // SAFETY: All slices have length `SPLIT_BAND_SIZE` (160 = 20 * 8).
+        unsafe {
+            let zero = _mm256_setzero_ps();
+            let vm0 = _mm256_set1_ps(dct_mod[0]);
+            let vm1 = _mm256_set1_ps(dct_mod[1]);
+            let vm2 = _mm256_set1_ps(dct_mod[2]);
+            let b0_ptr = input[0].as_ptr();
+            let b1_ptr = input[1].as_ptr();
+            let b2_ptr = input[2].as_ptr();
+            let dst_ptr = dst.as_mut_ptr();
+
+            let mut k = 0usize;
+            while k < SPLIT_BAND_SIZE {
+                let s0 = _mm256_add_ps(zero, _mm256_mul_ps(vm0, _mm256_loadu_ps(b0_ptr.add(k))));
+                let s1 = _mm256_add_ps(s0, _mm256_mul_ps(vm1, _mm256_loadu_ps(b1_ptr.add(k))));
+                let s2 = _mm256_add_ps(s1, _mm256_mul_ps(vm2, _mm256_loadu_ps(b2_ptr.add(k))));
+                _mm256_storeu_ps(dst_ptr.add(k), s2);
+                k += 8;
+            }
+        }
+    }
+
+    /// Runs `filter_core` and accumulates `3.0 * out` directly into a contiguous
+    /// upsampling phase buffer.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn filter_and_accum_phase<const FMA: bool>(
+        filter_index: usize,
+        in_shift: usize,
+        in_subsampled: &[f32; SPLIT_BAND_SIZE],
+        state: &mut [f32; MEMORY_SIZE],
+        phase: &mut [f32; SPLIT_BAND_SIZE],
+    ) {
+        let filter = &FILTER_COEFFS[filter_index];
+        let head = filter_head::<FMA>(filter, in_subsampled, in_shift, state);
+
+        // SAFETY: All pointer accesses stay within `[0..SPLIT_BAND_SIZE]` (160 = 20 * 8)
+        // and `head[0..16]`. `base = k - in_shift` satisfies `13 <= base <= 152`.
+        unsafe {
+            let vscale = _mm256_set1_ps(SUB_SAMPLING as f32);
+            let phase_ptr = phase.as_mut_ptr();
+            let head_ptr = head.as_ptr();
+
+            let mut k = 0usize;
+            while k < HEAD_SIZE {
+                let y = _mm256_loadu_ps(head_ptr.add(k));
+                let cur = _mm256_loadu_ps(phase_ptr.add(k));
+                _mm256_storeu_ps(
+                    phase_ptr.add(k),
+                    _mm256_add_ps(cur, _mm256_mul_ps(vscale, y)),
+                );
+                k += 8;
+            }
+
+            let vf0 = _mm256_set1_ps(filter[0]);
+            let vf1 = _mm256_set1_ps(filter[1]);
+            let vf2 = _mm256_set1_ps(filter[2]);
+            let vf3 = _mm256_set1_ps(filter[3]);
+            let in_ptr = in_subsampled.as_ptr();
+
+            while k < SPLIT_BAND_SIZE {
+                let y = fir4_8::<FMA>(vf0, vf1, vf2, vf3, in_ptr, k - in_shift);
+                let cur = _mm256_loadu_ps(phase_ptr.add(k));
+                _mm256_storeu_ps(
+                    phase_ptr.add(k),
+                    _mm256_add_ps(cur, _mm256_mul_ps(vscale, y)),
+                );
+                k += 8;
+            }
+        }
+
+        state.copy_from_slice(&in_subsampled[SPLIT_BAND_SIZE - MEMORY_SIZE..]);
+    }
+
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn synthesis<const FMA: bool>(
+        state_synthesis: &mut [[f32; MEMORY_SIZE]; NUM_NON_ZERO_FILTERS],
+        input: &[[f32; SPLIT_BAND_SIZE]; NUM_BANDS],
+        output: &mut [f32; FULL_BAND_SIZE],
+    ) {
+        let mut phase0 = [0.0f32; SPLIT_BAND_SIZE];
+        let mut phase1 = [0.0f32; SPLIT_BAND_SIZE];
+        let mut phase2 = [0.0f32; SPLIT_BAND_SIZE];
+
+        // Reusable modulated inputs: `DCT_MODULATION` rows repeat identically
+        // across (1, 9), (3, 7), (4, 6), and (2, 8).
+        let mut in_tmp = [0.0f32; SPLIT_BAND_SIZE];
+        let mut in_f1_f9 = [0.0f32; SPLIT_BAND_SIZE];
+        let mut in_f3_f7 = [0.0f32; SPLIT_BAND_SIZE];
+        let mut in_f4_f6 = [0.0f32; SPLIT_BAND_SIZE];
+        let mut in_f2_f8 = [0.0f32; SPLIT_BAND_SIZE];
+
+        // SAFETY: Caller guarantees AVX2 + FMA.
+        unsafe {
+            // us = 0: filters 0 (shift 0), 5 (shift 2).
+            modulate_synthesis_input(&DCT_MODULATION[0], input, &mut in_tmp);
+            filter_and_accum_phase::<FMA>(0, 0, &in_tmp, &mut state_synthesis[0], &mut phase0);
+            modulate_synthesis_input(&DCT_MODULATION[5], input, &mut in_tmp);
+            filter_and_accum_phase::<FMA>(5, 2, &in_tmp, &mut state_synthesis[5], &mut phase0);
+
+            // us = 1: filters 1 (shift 0), 3 (shift 1), 6 (shift 2), 8 (shift 3).
+            modulate_synthesis_input(&DCT_MODULATION[1], input, &mut in_f1_f9);
+            filter_and_accum_phase::<FMA>(1, 0, &in_f1_f9, &mut state_synthesis[1], &mut phase1);
+            modulate_synthesis_input(&DCT_MODULATION[3], input, &mut in_f3_f7);
+            filter_and_accum_phase::<FMA>(3, 1, &in_f3_f7, &mut state_synthesis[3], &mut phase1);
+            modulate_synthesis_input(&DCT_MODULATION[6], input, &mut in_f4_f6);
+            filter_and_accum_phase::<FMA>(6, 2, &in_f4_f6, &mut state_synthesis[6], &mut phase1);
+            modulate_synthesis_input(&DCT_MODULATION[8], input, &mut in_f2_f8);
+            filter_and_accum_phase::<FMA>(8, 3, &in_f2_f8, &mut state_synthesis[8], &mut phase1);
+
+            // us = 2: filters 2 (shift 0), 4 (shift 1), 7 (shift 2), 9 (shift 3),
+            // reusing the identical DCT-modulated inputs from us = 1.
+            filter_and_accum_phase::<FMA>(2, 0, &in_f2_f8, &mut state_synthesis[2], &mut phase2);
+            filter_and_accum_phase::<FMA>(4, 1, &in_f4_f6, &mut state_synthesis[4], &mut phase2);
+            filter_and_accum_phase::<FMA>(7, 2, &in_f3_f7, &mut state_synthesis[7], &mut phase2);
+            filter_and_accum_phase::<FMA>(9, 3, &in_f1_f9, &mut state_synthesis[9], &mut phase2);
+        }
+
+        for (k, chunk) in output
+            .as_chunks_mut::<SUB_SAMPLING>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            chunk[0] = phase0[k];
+            chunk[1] = phase1[k];
+            chunk[2] = phase2[k];
         }
     }
 }
@@ -504,5 +885,91 @@ mod tests {
                 assert_eq!(s, 0.0);
             }
         }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_matches_scalar_bit_exact_plain_and_fma() {
+        if detect_backend() != SimdBackend::Avx2 {
+            return;
+        }
+
+        fn check<const FMA: bool>() {
+            let mut fb_scalar = ThreeBandFilterBank::new();
+            let mut fb_avx2 = ThreeBandFilterBank::new();
+
+            let mut rng = 0x51A7_9E37_79B9_7F4Au64;
+            let mut next_f32 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                ((rng >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+            };
+
+            let mut frames: Vec<[f32; FULL_BAND_SIZE]> = vec![
+                [0.0; FULL_BAND_SIZE],
+                [-0.0; FULL_BAND_SIZE],
+                [1.0; FULL_BAND_SIZE],
+                [-1.0; FULL_BAND_SIZE],
+            ];
+            let mut imp = [0.0f32; FULL_BAND_SIZE];
+            imp[0] = 1.0;
+            imp[1] = -0.5;
+            imp[2] = 0.25;
+            imp[479] = -1.0;
+            frames.push(imp);
+            for _ in 0..30 {
+                let mut frame = [0.0f32; FULL_BAND_SIZE];
+                for s in &mut frame {
+                    *s = next_f32();
+                }
+                frames.push(frame);
+            }
+
+            for (idx, frame) in frames.iter().enumerate() {
+                let mut bands_scalar = [[0.0f32; SPLIT_BAND_SIZE]; NUM_BANDS];
+                let mut bands_avx2 = [[0.0f32; SPLIT_BAND_SIZE]; NUM_BANDS];
+                fb_scalar.analysis_scalar::<FMA>(frame, &mut bands_scalar);
+                // SAFETY: Checked `detect_backend() == SimdBackend::Avx2` above.
+                unsafe {
+                    avx2::analysis::<FMA>(&mut fb_avx2.state_analysis, frame, &mut bands_avx2);
+                }
+                assert_eq!(
+                    bits(bands_avx2.as_flattened()),
+                    bits(bands_scalar.as_flattened()),
+                    "analysis mismatch (FMA={FMA}) on frame {idx}"
+                );
+                assert_eq!(
+                    bits(fb_avx2.state_analysis.as_flattened()),
+                    bits(fb_scalar.state_analysis.as_flattened()),
+                    "analysis state mismatch (FMA={FMA}) on frame {idx}"
+                );
+
+                let mut out_scalar = [0.0f32; FULL_BAND_SIZE];
+                let mut out_avx2 = [0.0f32; FULL_BAND_SIZE];
+                fb_scalar.synthesis_scalar::<FMA>(&bands_scalar, &mut out_scalar);
+                // SAFETY: Checked `detect_backend() == SimdBackend::Avx2` above.
+                unsafe {
+                    avx2::synthesis::<FMA>(
+                        &mut fb_avx2.state_synthesis,
+                        &bands_avx2,
+                        &mut out_avx2,
+                    );
+                }
+                assert_eq!(
+                    bits(&out_avx2),
+                    bits(&out_scalar),
+                    "synthesis mismatch (FMA={FMA}) on frame {idx}"
+                );
+                assert_eq!(
+                    bits(fb_avx2.state_synthesis.as_flattened()),
+                    bits(fb_scalar.state_synthesis.as_flattened()),
+                    "synthesis state mismatch (FMA={FMA}) on frame {idx}"
+                );
+            }
+        }
+
+        check::<false>();
+        check::<true>();
     }
 }
