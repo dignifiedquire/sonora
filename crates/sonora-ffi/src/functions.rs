@@ -371,10 +371,24 @@ pub unsafe extern "C" fn wap_process_stream_i16(
         }
         let in_cfg = input_config.to_rust();
         let out_cfg = output_config.to_rust();
-        let expected_src_len = in_cfg.num_frames() * in_cfg.num_channels() as usize;
-        let expected_dest_len = out_cfg.num_frames() * out_cfg.num_channels() as usize;
+        let Some(expected_src_len) = in_cfg
+            .num_frames()
+            .checked_mul(usize::from(in_cfg.num_channels()))
+        else {
+            return WapError::BadDataLength;
+        };
+        let Some(expected_dest_len) = out_cfg
+            .num_frames()
+            .checked_mul(usize::from(out_cfg.num_channels()))
+        else {
+            return WapError::BadDataLength;
+        };
 
-        if (src_len as usize) < expected_src_len || (dest_len as usize) < expected_dest_len {
+        if src_len < 0
+            || dest_len < 0
+            || (src_len as usize) < expected_src_len
+            || (dest_len as usize) < expected_dest_len
+        {
             return WapError::BadDataLength;
         }
 
@@ -414,10 +428,24 @@ pub unsafe extern "C" fn wap_process_reverse_stream_i16(
         }
         let in_cfg = input_config.to_rust();
         let out_cfg = output_config.to_rust();
-        let expected_src_len = in_cfg.num_frames() * in_cfg.num_channels() as usize;
-        let expected_dest_len = out_cfg.num_frames() * out_cfg.num_channels() as usize;
+        let Some(expected_src_len) = in_cfg
+            .num_frames()
+            .checked_mul(usize::from(in_cfg.num_channels()))
+        else {
+            return WapError::BadDataLength;
+        };
+        let Some(expected_dest_len) = out_cfg
+            .num_frames()
+            .checked_mul(usize::from(out_cfg.num_channels()))
+        else {
+            return WapError::BadDataLength;
+        };
 
-        if (src_len as usize) < expected_src_len || (dest_len as usize) < expected_dest_len {
+        if src_len < 0
+            || dest_len < 0
+            || (src_len as usize) < expected_src_len
+            || (dest_len as usize) < expected_dest_len
+        {
             return WapError::BadDataLength;
         }
 
@@ -1585,6 +1613,75 @@ mod tests {
                 assert!(s.is_finite(), "non-finite output at frame {i}");
             }
         }
+
+        unsafe { wap_destroy(apm) };
+    }
+
+    #[test]
+    fn process_stream_i16_rejects_negative_lengths() {
+        let apm = wap_create();
+        assert!(!apm.is_null());
+
+        let stream_config = WapStreamConfig {
+            sample_rate_hz: 16000,
+            num_channels: 1,
+        };
+        // Provide valid 160-sample buffers so the test stays memory-safe even
+        // if a buggy implementation ignores negative lengths.
+        let src = [0i16; 160];
+        let mut dest = [0i16; 160];
+
+        let err_neg_src = unsafe {
+            wap_process_stream_i16(
+                apm,
+                src.as_ptr(),
+                -1,
+                stream_config,
+                stream_config,
+                dest.as_mut_ptr(),
+                160,
+            )
+        };
+        assert_eq!(err_neg_src, WapError::BadDataLength);
+
+        let err_neg_dest = unsafe {
+            wap_process_stream_i16(
+                apm,
+                src.as_ptr(),
+                160,
+                stream_config,
+                stream_config,
+                dest.as_mut_ptr(),
+                -1,
+            )
+        };
+        assert_eq!(err_neg_dest, WapError::BadDataLength);
+
+        let err_rev_neg_src = unsafe {
+            wap_process_reverse_stream_i16(
+                apm,
+                src.as_ptr(),
+                i32::MIN,
+                stream_config,
+                stream_config,
+                dest.as_mut_ptr(),
+                160,
+            )
+        };
+        assert_eq!(err_rev_neg_src, WapError::BadDataLength);
+
+        let err_rev_neg_dest = unsafe {
+            wap_process_reverse_stream_i16(
+                apm,
+                src.as_ptr(),
+                160,
+                stream_config,
+                stream_config,
+                dest.as_mut_ptr(),
+                -160,
+            )
+        };
+        assert_eq!(err_rev_neg_dest, WapError::BadDataLength);
 
         unsafe { wap_destroy(apm) };
     }
