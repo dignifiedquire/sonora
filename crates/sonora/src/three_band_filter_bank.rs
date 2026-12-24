@@ -5,7 +5,9 @@
 //!
 //! Ported from `modules/audio_processing/three_band_filter_bank.h/cc`.
 
-use sonora_simd::{NATIVE_FMA, SimdBackend, detect_backend};
+use sonora_simd::NATIVE_FMA;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use sonora_simd::{SimdBackend, detect_backend};
 
 const SQRT_3: f32 = 1.732_050_8;
 
