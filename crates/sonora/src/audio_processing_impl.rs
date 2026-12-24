@@ -230,8 +230,12 @@ impl AudioProcessingImpl {
 
     /// Applies a new configuration, selectively reinitializing submodules.
     pub(crate) fn apply_config(&mut self, config: Config) {
-        let aec_config_changed =
-            self.config.echo_canceller.is_some() != config.echo_canceller.is_some();
+        let aec_config_changed = self
+            .config
+            .echo_canceller
+            .as_ref()
+            .map(|ec| ec.transparent_mode)
+            != config.echo_canceller.as_ref().map(|ec| ec.transparent_mode);
 
         let agc2_config_changed = self.config.gain_controller2 != config.gain_controller2;
 
@@ -1324,7 +1328,11 @@ impl AudioProcessingImpl {
         // caller's config applies to mono and multichannel render alike.
         let multichannel_config = match self.echo_canceller3_config {
             Some(_) => None,
-            None => Some(EchoCanceller3Config::create_default_multichannel_config()),
+            None => {
+                let mut mc = EchoCanceller3Config::create_default_multichannel_config();
+                mc.echo_removal_control.transparent_mode = ec.transparent_mode;
+                Some(mc)
+            }
         };
 
         self.submodules.echo_controller = Some(EchoCanceller3::new(
@@ -1669,5 +1677,97 @@ mod tests {
         apm.initialize_with_config(config);
         assert!(apm.capture.capture_audio.is_some());
         assert!(apm.render.render_audio.is_some());
+    }
+
+    #[test]
+    fn transparent_mode_preserved_after_stereo_render_detection() {
+        use sonora_aec3::config::TransparentModeType;
+
+        use crate::config::Pipeline;
+
+        let config = Config {
+            pipeline: Pipeline {
+                multi_channel_render: true,
+                ..Default::default()
+            },
+            echo_canceller: Some(EchoCanceller {
+                transparent_mode: TransparentModeType::Hmm,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut apm = AudioProcessingImpl::with_config(config);
+        let render_cfg = StreamConfig::new(16000, 2);
+        let capture_cfg = StreamConfig::new(16000, 1);
+        let left = [0.25f32; 160];
+        let right = [-0.25f32; 160];
+        let mut out_l = [0.0f32; 160];
+        let mut out_r = [0.0f32; 160];
+        let cap = [0.0f32; 160];
+        let mut cap_out = [0.0f32; 160];
+
+        // Feed distinct stereo render frames long enough for
+        // MultiChannelContentDetector (2s hysteresis) to switch ConfigSelector
+        // to multichannel_config.
+        for _ in 0..250 {
+            apm.process_reverse_stream(
+                &[&left, &right],
+                &render_cfg,
+                &render_cfg,
+                &mut [&mut out_l, &mut out_r],
+            );
+            apm.process_stream(&[&cap], &capture_cfg, &capture_cfg, &mut [&mut cap_out]);
+        }
+
+        let ec = apm.submodules.echo_controller.as_ref().unwrap();
+        assert!(
+            ec.stereo_render_processing_active_for_testing(),
+            "expected stereo render detection to switch to multichannel config"
+        );
+        assert_eq!(
+            ec.active_config().echo_removal_control.transparent_mode,
+            TransparentModeType::Hmm
+        );
+    }
+
+    #[test]
+    fn apply_config_updates_transparent_mode() {
+        use sonora_aec3::config::TransparentModeType;
+
+        let mut apm = AudioProcessingImpl::with_config(Config {
+            echo_canceller: Some(EchoCanceller {
+                transparent_mode: TransparentModeType::Legacy,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            apm.submodules
+                .echo_controller
+                .as_ref()
+                .unwrap()
+                .active_config()
+                .echo_removal_control
+                .transparent_mode,
+            TransparentModeType::Legacy
+        );
+
+        apm.apply_config(Config {
+            echo_canceller: Some(EchoCanceller {
+                transparent_mode: TransparentModeType::Hmm,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            apm.submodules
+                .echo_controller
+                .as_ref()
+                .unwrap()
+                .active_config()
+                .echo_removal_control
+                .transparent_mode,
+            TransparentModeType::Hmm
+        );
     }
 }
