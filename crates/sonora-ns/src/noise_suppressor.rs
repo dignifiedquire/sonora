@@ -278,6 +278,9 @@ pub struct NoiseSuppressor {
     /// Upper band gain computed during the most recent `process()` call.
     /// Only meaningful when `num_bands > 1`.
     cached_upper_band_gain: f32,
+    /// Whether the capture output is consumed downstream. When `false`,
+    /// `process()` still updates estimators but skips filtering and synthesis.
+    capture_output_used: bool,
 }
 
 impl NoiseSuppressor {
@@ -292,6 +295,7 @@ impl NoiseSuppressor {
             channel: ChannelState::new(suppression_params, 1),
             filter_bank_state: FilterBankState::new(),
             cached_upper_band_gain: 1.0,
+            capture_output_used: true,
         }
     }
 
@@ -311,7 +315,17 @@ impl NoiseSuppressor {
             channel: ChannelState::new(suppression_params, num_bands),
             filter_bank_state: FilterBankState::new(),
             cached_upper_band_gain: 1.0,
+            capture_output_used: true,
         }
+    }
+
+    /// Notify the noise suppressor whether the capture output is used.
+    ///
+    /// When `false` (muted), [`process()`](Self::process) still updates the
+    /// noise and Wiener filter estimators so state stays current, but skips
+    /// applying the filter, inverse FFT, and overlap-add synthesis.
+    pub fn set_capture_output_usage(&mut self, capture_output_used: bool) {
+        self.capture_output_used = capture_output_used;
     }
 
     /// Create a noise suppressor with the given suppression level.
@@ -468,6 +482,12 @@ impl NoiseSuppressor {
                 &ch.prev_analysis_signal_spectrum,
                 &fbs.signal_spectrum,
             );
+        }
+
+        // Only apply the filter and run synthesis if the capture output is used
+        // (matches C++ `NoiseSuppressor::Process`).
+        if !self.capture_output_used {
+            return;
         }
 
         // Apply the filter to the frequency domain.
@@ -725,5 +745,40 @@ mod tests {
         for &v in &memory {
             assert_eq!(v, 1.0);
         }
+    }
+
+    #[test]
+    fn capture_output_unused_skips_synthesis_but_updates_estimators() {
+        let mut ns = NoiseSuppressor::new(NsConfig::default());
+        ns.set_capture_output_usage(false);
+
+        let mut frame = [0.0f32; NS_FRAME_SIZE];
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s = 500.0 * ((i as f32) * 0.25).sin();
+        }
+        let orig = frame;
+        let initial_filter = *ns.channel.wiener_filter.filter();
+
+        for _ in 0..10 {
+            ns.analyze(&frame);
+            ns.process(&mut frame);
+            assert_eq!(frame, orig, "muted frame should not be modified");
+            assert_eq!(
+                ns.channel.process_synthesis_memory, [0.0; OVERLAP_SIZE],
+                "synthesis memory must remain untouched while muted"
+            );
+        }
+
+        assert_ne!(
+            *ns.channel.wiener_filter.filter(),
+            initial_filter,
+            "Wiener filter must keep updating while muted"
+        );
+
+        // Re-enabling output resumes suppression immediately.
+        ns.set_capture_output_usage(true);
+        ns.analyze(&frame);
+        ns.process(&mut frame);
+        assert_ne!(frame, orig, "unmuted frame should be filtered");
     }
 }
