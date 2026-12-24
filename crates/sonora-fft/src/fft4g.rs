@@ -35,6 +35,11 @@ use std::ptr;
 
 use sonora_simd::NATIVE_FMA;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::fft4g_avx2::{
+    Fft4g256Avx2Tables, irdft_256_fma, irdft_256_plain, rdft_256_fma, rdft_256_plain,
+};
+
 /// Variable-size real FFT using Ooura's fft4g algorithm.
 ///
 /// Supports power-of-2 sizes (`n >= 2`). Twiddle tables and bit-reversal
@@ -56,6 +61,9 @@ pub struct Fft4g {
     /// Twiddle factor table: `w[0..nw-1]` = cos/sin for complex FFT,
     /// `w[nw..nw+nc-1]` = cos/sin for real FFT post-processing.
     w: Vec<f32>,
+    /// Precomputed AVX2 twiddle tables for `n == 256` (derived from `w`).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    avx2_256: Option<Box<Fft4g256Avx2Tables>>,
 }
 
 impl Fft4g {
@@ -89,6 +97,13 @@ impl Fft4g {
         // Precompute the bit-reversal index table (C rebuilds this every call).
         let (bitrv_ip, bitrv_m, bitrv_long) = build_bitrv_table(n);
 
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let avx2_256 = if n == 256 && is_x86_feature_detected!("avx2") {
+            Some(Box::new(Fft4g256Avx2Tables::from_w(&w)))
+        } else {
+            None
+        };
+
         Self {
             n,
             nw,
@@ -97,6 +112,8 @@ impl Fft4g {
             bitrv_m,
             bitrv_long,
             w,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            avx2_256,
         }
     }
 
@@ -122,6 +139,25 @@ impl Fft4g {
     #[inline(always)]
     fn rdft_with<const FMA: bool>(&self, a: &mut [f32]) {
         assert_eq!(a.len(), self.n, "input length must be {}", self.n);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(tables) = &self.avx2_256
+            && let Ok(arr) = <&mut [f32; 256]>::try_from(&mut *a)
+        {
+            if !FMA {
+                // SAFETY: `self.avx2_256` is only populated when AVX2 is detected.
+                unsafe { rdft_256_plain(arr, tables) };
+                return;
+            } else if is_x86_feature_detected!("fma") {
+                // SAFETY: AVX2 was verified at construction and FMA above.
+                unsafe { rdft_256_fma(arr, tables) };
+                return;
+            }
+        }
+        self.rdft_scalar_with::<FMA>(a);
+    }
+
+    #[inline(always)]
+    fn rdft_scalar_with<const FMA: bool>(&self, a: &mut [f32]) {
         let n = self.n;
 
         if n > 4 {
@@ -152,6 +188,25 @@ impl Fft4g {
     #[inline(always)]
     fn irdft_with<const FMA: bool>(&self, a: &mut [f32]) {
         assert_eq!(a.len(), self.n, "input length must be {}", self.n);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(tables) = &self.avx2_256
+            && let Ok(arr) = <&mut [f32; 256]>::try_from(&mut *a)
+        {
+            if !FMA {
+                // SAFETY: `self.avx2_256` is only populated when AVX2 is detected.
+                unsafe { irdft_256_plain(arr, tables) };
+                return;
+            } else if is_x86_feature_detected!("fma") {
+                // SAFETY: AVX2 was verified at construction and FMA above.
+                unsafe { irdft_256_fma(arr, tables) };
+                return;
+            }
+        }
+        self.irdft_scalar_with::<FMA>(a);
+    }
+
+    #[inline(always)]
+    fn irdft_scalar_with<const FMA: bool>(&self, a: &mut [f32]) {
         let n = self.n;
 
         a[1] = 0.5 * (a[0] - a[1]);
@@ -1416,6 +1471,87 @@ mod tests {
                 (freq_energy - expected).abs() / expected < 1e-3,
                 "Parseval: freq_energy={freq_energy}, expected={expected}"
             );
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_256_matches_scalar_bit_exact_plain_and_fma() {
+        use std::array::from_fn;
+
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        let fft = Fft4g::new(256);
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut next_f32 = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32 / (1u64 << 24) as f32) * 2000.0 - 1000.0
+        };
+
+        let mut cases: Vec<[f32; 256]> = vec![
+            [0.0; 256],
+            [-0.0; 256],
+            [1.0; 256],
+            from_fn(|i| i as f32 * 0.01),
+            from_fn(|i| (i as f32 * 0.17).sin()),
+        ];
+        for idx in 0..256 {
+            let mut imp = [0.0f32; 256];
+            imp[idx] = 1.0;
+            cases.push(imp);
+        }
+        for _ in 0..200 {
+            cases.push(from_fn(|_| next_f32()));
+        }
+
+        for (case_idx, input) in cases.iter().enumerate() {
+            // Plain (FMA = false)
+            let mut scalar_fwd = *input;
+            fft.rdft_scalar_with::<false>(&mut scalar_fwd);
+            let mut avx_fwd = *input;
+            fft.rdft_with::<false>(&mut avx_fwd);
+            assert_eq!(
+                bits(&avx_fwd),
+                bits(&scalar_fwd),
+                "rdft plain bit mismatch on case {case_idx}"
+            );
+
+            let mut scalar_inv = scalar_fwd;
+            fft.irdft_scalar_with::<false>(&mut scalar_inv);
+            let mut avx_inv = scalar_fwd;
+            fft.irdft_with::<false>(&mut avx_inv);
+            assert_eq!(
+                bits(&avx_inv),
+                bits(&scalar_inv),
+                "irdft plain bit mismatch on case {case_idx}"
+            );
+
+            // FMA (FMA = true)
+            if is_x86_feature_detected!("fma") {
+                let mut scalar_fwd = *input;
+                fft.rdft_scalar_with::<true>(&mut scalar_fwd);
+                let mut avx_fwd = *input;
+                fft.rdft_with::<true>(&mut avx_fwd);
+                assert_eq!(
+                    bits(&avx_fwd),
+                    bits(&scalar_fwd),
+                    "rdft fma bit mismatch on case {case_idx}"
+                );
+
+                let mut scalar_inv = scalar_fwd;
+                fft.irdft_scalar_with::<true>(&mut scalar_inv);
+                let mut avx_inv = scalar_fwd;
+                fft.irdft_with::<true>(&mut avx_inv);
+                assert_eq!(
+                    bits(&avx_inv),
+                    bits(&scalar_inv),
+                    "irdft fma bit mismatch on case {case_idx}"
+                );
+            }
         }
     }
 }
