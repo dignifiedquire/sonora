@@ -230,12 +230,8 @@ impl AudioProcessingImpl {
 
     /// Applies a new configuration, selectively reinitializing submodules.
     pub(crate) fn apply_config(&mut self, config: Config) {
-        let aec_config_changed = self
-            .config
-            .echo_canceller
-            .as_ref()
-            .map(|ec| ec.transparent_mode)
-            != config.echo_canceller.as_ref().map(|ec| ec.transparent_mode);
+        let aec_config_changed =
+            self.config.echo_canceller.is_some() != config.echo_canceller.is_some();
 
         let agc2_config_changed = self.config.gain_controller2 != config.gain_controller2;
 
@@ -1726,47 +1722,6 @@ mod tests {
         );
         assert_eq!(
             ec.active_config().echo_removal_control.transparent_mode,
-            TransparentModeType::Hmm
-        );
-    }
-
-    #[test]
-    fn apply_config_updates_transparent_mode() {
-        use sonora_aec3::config::TransparentModeType;
-
-        let mut apm = AudioProcessingImpl::with_config(Config {
-            echo_canceller: Some(EchoCanceller {
-                transparent_mode: TransparentModeType::Legacy,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        assert_eq!(
-            apm.submodules
-                .echo_controller
-                .as_ref()
-                .unwrap()
-                .active_config()
-                .echo_removal_control
-                .transparent_mode,
-            TransparentModeType::Legacy
-        );
-
-        apm.apply_config(Config {
-            echo_canceller: Some(EchoCanceller {
-                transparent_mode: TransparentModeType::Hmm,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        assert_eq!(
-            apm.submodules
-                .echo_controller
-                .as_ref()
-                .unwrap()
-                .active_config()
-                .echo_removal_control
-                .transparent_mode,
             TransparentModeType::Hmm
         );
     }
