@@ -43,9 +43,8 @@ reach:
    Sonora cannot export the linear AEC output. When the flag is true, it
    analyses the signal after echo cancellation. Upstream analyses the signal
    before it.
-6. **Emulated mic gain.** A change of the emulated analog level does not count
-   as an input volume change (`audio_processing_impl.rs:530`). AGC2 therefore
-   does not reset its speech level estimator and saturation protector.
+6. **Emulated mic gain.** Fixed in #80. A change of the emulated analog level
+   counts as an input volume change, as upstream.
 7. **Transparent mode.** Fixed in #81. `TransparentModeType::Hmm` also applies
    to the multichannel AEC3 configuration, as upstream's field trial does.
 8. **Muted output.** Noise suppression is not told when the capture output is
@@ -68,7 +67,7 @@ of 0.2 and a low-frequency test signal (`crates/sonora-bench/tests/cpp_compariso
 | `capture_downmix_method` (average) | Ported | |
 | Adaptive capture mixing: `DownmixMethod::kAdaptive`, `capture_downmix_method_stereo_aec`, `capture_mixer/` | Missing | Default upstream since M160. See UPSTREAM.md. |
 | Adaptive downmix of stereo to mono | Field-trial only | `WebRTC-ApmAdaptiveCaptureDownmixing` |
-| `pre_amplifier`, `capture_level_adjustment` | Ported with deviation | Emulated mic gain, summary item 6. |
+| `pre_amplifier`, `capture_level_adjustment` | Ported | Emulated mic gain matches upstream. Summary item 6, fixed in #80. |
 | `high_pass_filter` | Ported with deviation | Band choice when unset, summary item 1. |
 | `echo_canceller`, `enforce_high_pass_filtering` | Ported | `mobile_mode` was removed upstream. |
 | `export_linear_aec_output`, `GetLinearAecOutput` | Missing | AEC3 fills the linear output internally but nothing exposes it. |
@@ -81,7 +80,7 @@ of 0.2 and a low-frequency test signal (`crates/sonora-bench/tests/cpp_compariso
 | `AnalyzeReverseStream` | Missing | Exists privately. |
 | `num_input_channels` and the other stream-state queries, `proc_split_sample_rate_hz` | Missing | Exist privately. `proc_sample_rate_hz` is public. |
 | `set_output_will_be_muted` | Ported with deviation | `set_capture_output_used`, applied on the next frame. Summary item 8. |
-| `set_stream_analog_level`, `recommended_stream_analog_level` | Ported with deviation | Setting a level does not clear the previous recommendation. |
+| `set_stream_analog_level`, `recommended_stream_analog_level` | Ported | Setting a level clears the previous recommendation, as upstream, since #80. |
 | `set_stream_delay_ms` | Ported | |
 | `set_stream_key_pressed` | Missing | Upstream only records it in AEC dumps. |
 | AEC dump | Deliberately skipped | Same record as `gain_controller1`. |
