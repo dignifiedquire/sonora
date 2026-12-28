@@ -7,6 +7,7 @@ use std::arch::aarch64::*;
 /// # Safety
 /// Caller must ensure NEON is available (always true on aarch64).
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     let len = a.len();
     let chunks = len / 4;
@@ -15,7 +16,7 @@ pub(crate) unsafe fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     let a_ptr = a.as_ptr();
     let b_ptr = b.as_ptr();
 
-    let mut acc = unsafe { vdupq_n_f32(0.0) };
+    let mut acc = vdupq_n_f32(0.0);
 
     for i in 0..chunks {
         let offset = i * 4;
@@ -26,7 +27,7 @@ pub(crate) unsafe fn dot_product(a: &[f32], b: &[f32]) -> f32 {
         }
     }
 
-    let mut result = unsafe { horizontal_sum(acc) };
+    let mut result = horizontal_sum(acc);
 
     let tail_start = chunks * 4;
     for i in 0..remainder {
@@ -41,6 +42,7 @@ pub(crate) unsafe fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn dual_dot_product(input: &[f32], k1: &[f32], k2: &[f32]) -> (f32, f32) {
     let len = input.len();
     let chunks = len / 4;
@@ -50,8 +52,8 @@ pub(crate) unsafe fn dual_dot_product(input: &[f32], k1: &[f32], k2: &[f32]) -> 
     let k1_ptr = k1.as_ptr();
     let k2_ptr = k2.as_ptr();
 
-    let mut acc1 = unsafe { vdupq_n_f32(0.0) };
-    let mut acc2 = unsafe { vdupq_n_f32(0.0) };
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
 
     for i in 0..chunks {
         let offset = i * 4;
@@ -64,8 +66,8 @@ pub(crate) unsafe fn dual_dot_product(input: &[f32], k1: &[f32], k2: &[f32]) -> 
         }
     }
 
-    let mut sum1 = unsafe { horizontal_sum(acc1) };
-    let mut sum2 = unsafe { horizontal_sum(acc2) };
+    let mut sum1 = horizontal_sum(acc1);
+    let mut sum2 = horizontal_sum(acc2);
 
     let tail_start = chunks * 4;
     for i in 0..remainder {
@@ -85,6 +87,7 @@ pub(crate) unsafe fn dual_dot_product(input: &[f32], k1: &[f32], k2: &[f32]) -> 
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn convolve_sinc(
     input: &[f32],
     k1: &[f32],
@@ -98,8 +101,8 @@ pub(crate) unsafe fn convolve_sinc(
     let k1_ptr = k1.as_ptr();
     let k2_ptr = k2.as_ptr();
 
-    let mut acc1 = unsafe { vdupq_n_f32(0.0) };
-    let mut acc2 = unsafe { vdupq_n_f32(0.0) };
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
 
     for i in 0..chunks {
         let offset = i * 4;
@@ -118,15 +121,13 @@ pub(crate) unsafe fn convolve_sinc(
     //       vmulq_f32(m_sums1, vmovq_n_f32(1.0 - kernel_interpolation_factor)),
     //       m_sums2, vmovq_n_f32(kernel_interpolation_factor));
     let factor = kernel_interpolation_factor as f32;
-    unsafe {
-        acc1 = vmlaq_f32(
-            vmulq_f32(acc1, vdupq_n_f32(1.0 - factor)),
-            acc2,
-            vdupq_n_f32(factor),
-        );
-    }
+    acc1 = vmlaq_f32(
+        vmulq_f32(acc1, vdupq_n_f32(1.0 - factor)),
+        acc2,
+        vdupq_n_f32(factor),
+    );
 
-    let mut result = unsafe { horizontal_sum(acc1) };
+    let mut result = horizontal_sum(acc1);
 
     // Scalar tail (KERNEL_SIZE=32 is divisible by 4, so never reached).
     let tail_start = chunks * 4;
@@ -146,6 +147,7 @@ pub(crate) unsafe fn convolve_sinc(
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn multiply_accumulate(acc: &mut [f32], a: &[f32], b: &[f32]) {
     let len = acc.len();
     let chunks = len / 4;
@@ -173,59 +175,51 @@ pub(crate) unsafe fn multiply_accumulate(acc: &mut [f32], a: &[f32], b: &[f32]) 
     }
 }
 
-/// NEON sum of all elements.
-///
-/// # Safety
-/// Caller must ensure NEON is available.
+/// Materialize four lanes from a complete chunk. LLVM folds this into
+/// one vector load without a raw pointer or an alignment assumption.
 #[inline]
-pub(crate) unsafe fn sum(x: &[f32]) -> f32 {
-    let len = x.len();
-    let chunks = len / 4;
-    let remainder = len % 4;
+#[target_feature(enable = "neon")]
+fn load4(&[a, b, c, d]: &[f32; 4]) -> float32x4_t {
+    let v = vdupq_n_f32(a);
+    let v = vsetq_lane_f32::<1>(b, v);
+    let v = vsetq_lane_f32::<2>(c, v);
+    vsetq_lane_f32::<3>(d, v)
+}
 
-    let mut acc = unsafe { vdupq_n_f32(0.0) };
-    let ptr = x.as_ptr();
-
-    for i in 0..chunks {
-        unsafe {
-            let v = vld1q_f32(ptr.add(i * 4));
-            acc = vaddq_f32(acc, v);
-        }
+/// NEON sum of all elements.
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "keep a single vector loop with an unrolled scalar tail"
+)]
+pub(crate) fn sum(x: &[f32]) -> f32 {
+    let (vectors, tail) = x.as_chunks::<4>();
+    let mut acc = vdupq_n_f32(0.0);
+    for i in 0..vectors.len() {
+        acc = vaddq_f32(acc, load4(&vectors[i]));
     }
-
-    let mut result = unsafe { horizontal_sum(acc) };
-
-    let tail_start = chunks * 4;
-    for i in 0..remainder {
-        result += x[tail_start + i];
+    let mut result = horizontal_sum(acc);
+    // The index form keeps the at-most-three scalar additions unrolled.
+    for i in 0..tail.len() {
+        result += tail[i];
     }
-
     result
 }
 
-/// NEON elementwise square root: `x[i] = sqrt(x[i])`
-///
-/// # Safety
-/// Caller must ensure NEON is available.
+/// Square roots of complete groups vectorize to fsqrt.4s.
 #[inline]
-pub(crate) unsafe fn elementwise_sqrt(x: &mut [f32]) {
-    let len = x.len();
-    let chunks = len / 4;
-    let remainder = len % 4;
-    let ptr = x.as_mut_ptr();
-
-    for i in 0..chunks {
-        let offset = i * 4;
-        unsafe {
-            let v = vld1q_f32(ptr.add(offset));
-            let result = vsqrtq_f32(v);
-            vst1q_f32(ptr.add(offset), result);
-        }
+#[allow(
+    clippy::needless_range_loop,
+    reason = "keep a single vector loop with an unrolled scalar tail"
+)]
+pub(crate) fn elementwise_sqrt(x: &mut [f32]) {
+    let (vectors, tail) = x.as_chunks_mut::<4>();
+    for i in 0..vectors.len() {
+        vectors[i] = vectors[i].map(f32::sqrt);
     }
-
-    let tail_start = chunks * 4;
-    for i in 0..remainder {
-        x[tail_start + i] = x[tail_start + i].sqrt();
+    for i in 0..tail.len() {
+        tail[i] = tail[i].sqrt();
     }
 }
 
@@ -234,6 +228,7 @@ pub(crate) unsafe fn elementwise_sqrt(x: &mut [f32]) {
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn elementwise_multiply(x: &[f32], y: &[f32], z: &mut [f32]) {
     let len = z.len();
     let chunks = len / 4;
@@ -265,6 +260,7 @@ pub(crate) unsafe fn elementwise_multiply(x: &[f32], y: &[f32], z: &mut [f32]) {
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn elementwise_accumulate(x: &[f32], z: &mut [f32]) {
     let len = z.len();
     let chunks = len / 4;
@@ -295,6 +291,7 @@ pub(crate) unsafe fn elementwise_accumulate(x: &[f32], z: &mut [f32]) {
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn power_spectrum(re: &[f32], im: &[f32], out: &mut [f32]) {
     let len = out.len();
     let chunks = len / 4;
@@ -327,6 +324,7 @@ pub(crate) unsafe fn power_spectrum(re: &[f32], im: &[f32], out: &mut [f32]) {
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn elementwise_min(a: &[f32], b: &[f32], out: &mut [f32]) {
     let len = out.len();
     let chunks = len / 4;
@@ -358,6 +356,7 @@ pub(crate) unsafe fn elementwise_min(a: &[f32], b: &[f32], out: &mut [f32]) {
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn elementwise_max(a: &[f32], b: &[f32], out: &mut [f32]) {
     let len = out.len();
     let chunks = len / 4;
@@ -391,6 +390,7 @@ pub(crate) unsafe fn elementwise_max(a: &[f32], b: &[f32], out: &mut [f32]) {
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn complex_multiply_accumulate(
     x_re: &[f32],
     x_im: &[f32],
@@ -447,6 +447,7 @@ pub(crate) unsafe fn complex_multiply_accumulate(
 /// # Safety
 /// Caller must ensure NEON is available.
 #[inline]
+#[target_feature(enable = "neon")]
 pub(crate) unsafe fn complex_multiply_accumulate_standard(
     x_re: &[f32],
     x_im: &[f32],
@@ -497,18 +498,52 @@ pub(crate) unsafe fn complex_multiply_accumulate_standard(
 }
 
 /// Reduce a float32x4_t to a scalar sum.
-#[inline(always)]
-unsafe fn horizontal_sum(v: float32x4_t) -> f32 {
-    unsafe {
-        let sum_pair = vadd_f32(vget_high_f32(v), vget_low_f32(v));
-        let sum = vpadd_f32(sum_pair, sum_pair);
-        vget_lane_f32::<0>(sum)
-    }
+#[inline]
+#[target_feature(enable = "neon")]
+fn horizontal_sum(v: float32x4_t) -> f32 {
+    let sum_pair = vadd_f32(vget_high_f32(v), vget_low_f32(v));
+    let sum = vpadd_f32(sum_pair, sum_pair);
+    vget_lane_f32::<0>(sum)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reductions_and_roots_cover_unaligned_vectors_and_tails() {
+        let data: Vec<_> = [1e20_f32, 1.0, -1e20, -0.0, 9.0, -3.0, 0.25]
+            .into_iter()
+            .cycle()
+            .take(133)
+            .collect();
+        for start in 0..4 {
+            for n in 0..=129 {
+                let x = &data[start..start + n];
+                let mut lanes = [0.0; 4];
+                let (chunks, tail) = x.as_chunks::<4>();
+                for chunk in chunks {
+                    for (lane, value) in lanes.iter_mut().zip(chunk) {
+                        *lane += value;
+                    }
+                }
+                let reduced = (lanes[2] + lanes[0]) + (lanes[3] + lanes[1]);
+                let expected = tail.iter().fold(reduced, |a, b| a + b);
+                // SAFETY: AArch64 supports NEON on this test target.
+                assert_eq!(unsafe { sum(x) }.to_bits(), expected.to_bits());
+                let mut roots = data.clone();
+                let slice = &mut roots[start..start + n];
+                for v in slice.iter_mut() {
+                    if *v < 0.0 {
+                        *v = -*v;
+                    }
+                }
+                let expected: Vec<_> = slice.iter().map(|v| v.sqrt().to_bits()).collect();
+                elementwise_sqrt(slice);
+                assert!(slice.iter().map(|v| v.to_bits()).eq(expected));
+            }
+        }
+    }
 
     #[test]
     fn test_neon_dot_product() {

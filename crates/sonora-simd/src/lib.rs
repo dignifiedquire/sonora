@@ -182,8 +182,7 @@ impl SimdBackend {
             // SAFETY: only detection creates Avx2.
             Self::Avx2 => unsafe { avx2::elementwise_sqrt(x) },
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: aarch64 always has NEON.
-            Self::Neon => unsafe { neon::elementwise_sqrt(x) },
+            Self::Neon => neon::elementwise_sqrt(x),
         }
     }
 
