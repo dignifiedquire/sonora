@@ -313,6 +313,9 @@ impl AudioProcessingImpl {
             .applied_input_volume
             .is_some_and(|prev| prev != volume);
         self.capture.applied_input_volume = Some(volume);
+        // Invalidate any previously recommended input volume; it will be
+        // recomputed by `process_capture_stream_locked()`.
+        self.capture.recommended_input_volume = None;
     }
 
     /// Returns the recommended input volume from AGC2.
@@ -503,28 +506,34 @@ impl AudioProcessingImpl {
         self.empty_queued_render_audio();
         self.handle_capture_runtime_settings();
 
-        let capture_buffer = self.capture.capture_audio.as_mut().unwrap();
-
         // Phase 1: Full-band high-pass filter (before splitting).
         if hpf_runs_in_full_band(&self.config)
             && let Some(hpf) = &mut self.submodules.high_pass_filter
         {
+            let capture_buffer = self.capture.capture_audio.as_mut().unwrap();
             hpf.process(capture_buffer, false);
         }
 
         // Phase 1b: Pre-level adjustment.
-        if let Some(adjuster) = &mut self.submodules.capture_levels_adjuster {
-            let emulation_enabled = self
-                .config
-                .capture_level_adjustment
+        let emulated_level =
+            self.submodules
+                .capture_levels_adjuster
                 .as_ref()
-                .is_some_and(|cla| cla.analog_mic_gain_emulation.is_some());
-            if emulation_enabled {
-                // Feed the emulated analog gain level as the applied input
-                // volume.
-                let level = adjuster.get_analog_mic_gain_level();
-                self.capture.applied_input_volume = Some(level);
-            }
+                .and_then(|adjuster| {
+                    self.config
+                        .capture_level_adjustment
+                        .as_ref()
+                        .and_then(|cla| cla.analog_mic_gain_emulation.as_ref())
+                        .map(|_| adjuster.get_analog_mic_gain_level())
+                });
+        if let Some(level) = emulated_level {
+            // Feed the emulated analog gain level through the same path as
+            // `set_stream_analog_level()` so `applied_input_volume_changed` is
+            // updated for AEC3 and AGC2.
+            self.set_applied_input_volume(level);
+        }
+        let capture_buffer = self.capture.capture_audio.as_mut().unwrap();
+        if let Some(adjuster) = &mut self.submodules.capture_levels_adjuster {
             adjuster.apply_pre_level_adjustment(capture_buffer);
         }
 
@@ -656,8 +665,15 @@ impl AudioProcessingImpl {
             }
         }
 
-        // Process upper bands if multi-band (delay compensation + gain + clamp).
-        if !self.submodules.noise_suppressors.is_empty() {
+        // Process upper bands if multi-band (delay compensation + gain + clamp),
+        // only when the suppressors' capture output is used (matches C++
+        // `NoiseSuppressor::Process`, which reads its own flag).
+        if self
+            .submodules
+            .noise_suppressors
+            .first()
+            .is_some_and(|ns| ns.is_capture_output_used())
+        {
             let num_bands = self.capture.capture_audio.as_ref().unwrap().num_bands();
             if num_bands > 1 {
                 // Aggregate upper band gain across channels (take minimum).
@@ -953,6 +969,9 @@ impl AudioProcessingImpl {
                     self.capture.capture_output_used = value;
                     if let Some(ec) = &mut self.submodules.echo_controller {
                         ec.set_capture_output_usage(value);
+                    }
+                    for ns in &mut self.submodules.noise_suppressors {
+                        ns.set_capture_output_usage(value);
                     }
                     if let Some(gc2) = &mut self.submodules.gain_controller2 {
                         gc2.set_capture_output_used(value);
@@ -1324,7 +1343,11 @@ impl AudioProcessingImpl {
         // caller's config applies to mono and multichannel render alike.
         let multichannel_config = match self.echo_canceller3_config {
             Some(_) => None,
-            None => Some(EchoCanceller3Config::create_default_multichannel_config()),
+            None => {
+                let mut mc = EchoCanceller3Config::create_default_multichannel_config();
+                mc.echo_removal_control.transparent_mode = ec.transparent_mode;
+                Some(mc)
+            }
         };
 
         self.submodules.echo_controller = Some(EchoCanceller3::new(
@@ -1669,5 +1692,218 @@ mod tests {
         apm.initialize_with_config(config);
         assert!(apm.capture.capture_audio.is_some());
         assert!(apm.render.render_audio.is_some());
+    }
+
+    #[test]
+    fn emulated_mic_gain_change_sets_applied_input_volume_changed() {
+        use std::array;
+        use std::f32::consts::PI;
+
+        use crate::config::{AdaptiveDigital, AnalogMicGainEmulation};
+
+        let config = Config {
+            capture_level_adjustment: Some(CaptureLevelAdjustment {
+                analog_mic_gain_emulation: Some(AnalogMicGainEmulation { initial_level: 255 }),
+                ..Default::default()
+            }),
+            echo_canceller: Some(EchoCanceller::default()),
+            gain_controller2: Some(GainController2 {
+                input_volume_controller: true,
+                adaptive_digital: Some(AdaptiveDigital::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut apm = AudioProcessingImpl::with_config(config);
+        let stream = StreamConfig::new(16000, 1);
+        // Full-scale 1 kHz signal passes the HPF and causes the input volume
+        // controller to reduce the recommended volume, updating the emulated
+        // mic gain.
+        let src_data: [f32; 160] = array::from_fn(|i| {
+            let phase = 2.0 * PI * 1000.0 * (i as f32) / 16000.0;
+            phase.sin().signum() * 1.0
+        });
+        let mut dst_data = [0.0f32; 160];
+
+        let mut saw_volume_change = false;
+        let mut prev_level = None;
+        for _ in 0..400 {
+            apm.process_stream(&[&src_data], &stream, &stream, &mut [&mut dst_data]);
+            let cur_level = apm.applied_input_volume();
+            if let (Some(prev), Some(cur)) = (prev_level, cur_level)
+                && prev != cur
+            {
+                assert!(
+                    apm.capture.applied_input_volume_changed,
+                    "expected applied_input_volume_changed=true when emulated level changed {prev} -> {cur}"
+                );
+                assert!(
+                    apm.capture.echo_path_gain_change,
+                    "expected echo_path_gain_change=true when emulated level changed {prev} -> {cur}"
+                );
+                saw_volume_change = true;
+                break;
+            }
+            prev_level = cur_level;
+        }
+        assert!(
+            saw_volume_change,
+            "expected clipping input to trigger at least one emulated analog gain adjustment"
+        );
+
+        // On a silent frame where the emulated level does not change, the flag
+        // must clear back to false.
+        let silence = [0.0f32; 160];
+        apm.process_stream(&[&silence], &stream, &stream, &mut [&mut dst_data]);
+        let level_before = apm.applied_input_volume();
+        apm.process_stream(&[&silence], &stream, &stream, &mut [&mut dst_data]);
+        assert_eq!(apm.applied_input_volume(), level_before);
+        assert!(!apm.capture.applied_input_volume_changed);
+    }
+
+    #[test]
+    fn set_applied_input_volume_invalidates_recommended_input_volume() {
+        let mut apm = AudioProcessingImpl::with_config(Config::default());
+        let stream = StreamConfig::new(16000, 1);
+        let src_data = [0.0f32; 160];
+        let mut dst_data = [0.0f32; 160];
+
+        apm.set_applied_input_volume(100);
+        apm.process_stream(&[&src_data], &stream, &stream, &mut [&mut dst_data]);
+        assert_eq!(apm.recommended_input_volume(), Some(100));
+
+        // Matches C++ AudioProcessingImpl::set_stream_analog_level_locked:
+        // updating the applied input volume invalidates any prior recommendation
+        // until the next process_stream() computes a fresh one.
+        apm.set_applied_input_volume(180);
+        assert_eq!(apm.recommended_input_volume(), None);
+    }
+
+    #[test]
+    fn transparent_mode_preserved_after_stereo_render_detection() {
+        use sonora_aec3::config::TransparentModeType;
+
+        use crate::config::Pipeline;
+
+        let config = Config {
+            pipeline: Pipeline {
+                multi_channel_render: true,
+                ..Default::default()
+            },
+            echo_canceller: Some(EchoCanceller {
+                transparent_mode: TransparentModeType::Hmm,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut apm = AudioProcessingImpl::with_config(config);
+        let render_cfg = StreamConfig::new(16000, 2);
+        let capture_cfg = StreamConfig::new(16000, 1);
+        let left = [0.25f32; 160];
+        let right = [-0.25f32; 160];
+        let mut out_l = [0.0f32; 160];
+        let mut out_r = [0.0f32; 160];
+        let cap = [0.0f32; 160];
+        let mut cap_out = [0.0f32; 160];
+
+        // Feed distinct stereo render frames long enough for
+        // MultiChannelContentDetector (2s hysteresis) to switch ConfigSelector
+        // to multichannel_config.
+        for _ in 0..250 {
+            apm.process_reverse_stream(
+                &[&left, &right],
+                &render_cfg,
+                &render_cfg,
+                &mut [&mut out_l, &mut out_r],
+            );
+            apm.process_stream(&[&cap], &capture_cfg, &capture_cfg, &mut [&mut cap_out]);
+        }
+
+        let ec = apm.submodules.echo_controller.as_ref().unwrap();
+        assert!(
+            ec.stereo_render_processing_active_for_testing(),
+            "expected stereo render detection to switch to multichannel config"
+        );
+        assert_eq!(
+            ec.active_config().echo_removal_control.transparent_mode,
+            TransparentModeType::Hmm
+        );
+    }
+
+    #[test]
+    fn noise_suppressor_rebuilt_while_muted_filters_as_upstream() {
+        use std::array;
+        use std::f32::consts::PI;
+
+        let config = |level| Config {
+            noise_suppression: Some(NoiseSuppression {
+                level,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let stream = StreamConfig::new(32000, 1);
+        let mut muted = AudioProcessingImpl::with_config(config(NoiseSuppressionLevel::Moderate));
+        let mut unmuted = AudioProcessingImpl::with_config(config(NoiseSuppressionLevel::Moderate));
+        muted.set_runtime_setting(RuntimeSetting::CaptureOutputUsed(false));
+        unmuted.set_runtime_setting(RuntimeSetting::CaptureOutputUsed(false));
+
+        let src: [f32; 320] = array::from_fn(|i| {
+            let t = i as f32 / 32000.0;
+            0.2 * (2.0 * PI * 440.0 * t).sin() + 0.1 * (2.0 * PI * 11000.0 * t).sin()
+        });
+        let mut out_muted = [0.0f32; 320];
+        let mut out_unmuted = [0.0f32; 320];
+        for _ in 0..10 {
+            muted.process_stream(&[&src], &stream, &stream, &mut [&mut out_muted]);
+            unmuted.process_stream(&[&src], &stream, &stream, &mut [&mut out_unmuted]);
+        }
+
+        muted.apply_config(config(NoiseSuppressionLevel::High));
+        unmuted.apply_config(config(NoiseSuppressionLevel::High));
+        unmuted.set_runtime_setting(RuntimeSetting::CaptureOutputUsed(true));
+        for frame in 0..10 {
+            muted.process_stream(&[&src], &stream, &stream, &mut [&mut out_muted]);
+            unmuted.process_stream(&[&src], &stream, &stream, &mut [&mut out_unmuted]);
+            if frame > 0 {
+                assert_eq!(out_muted.map(f32::to_bits), out_unmuted.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn noise_suppressor_skips_filtering_when_capture_output_unused() {
+        use std::array;
+        use std::f32::consts::PI;
+
+        use crate::config::HighPassFilter as HighPassFilterConfig;
+
+        let stream = StreamConfig::new(16000, 1);
+        let mut apm_ns = AudioProcessingImpl::with_config(Config {
+            high_pass_filter: Some(HighPassFilterConfig::default()),
+            noise_suppression: Some(NoiseSuppression::default()),
+            ..Default::default()
+        });
+        let mut apm_hpf = AudioProcessingImpl::with_config(Config {
+            high_pass_filter: Some(HighPassFilterConfig::default()),
+            ..Default::default()
+        });
+
+        apm_ns.set_runtime_setting(RuntimeSetting::CaptureOutputUsed(false));
+        apm_hpf.set_runtime_setting(RuntimeSetting::CaptureOutputUsed(false));
+
+        let src: [f32; 160] =
+            array::from_fn(|i| 0.3 * (2.0 * PI * 440.0 * (i as f32) / 16000.0).sin());
+        let mut out_ns = [0.0f32; 160];
+        let mut out_hpf = [0.0f32; 160];
+
+        for frame_idx in 0..15 {
+            apm_ns.process_stream(&[&src], &stream, &stream, &mut [&mut out_ns]);
+            apm_hpf.process_stream(&[&src], &stream, &stream, &mut [&mut out_hpf]);
+            assert_eq!(
+                out_ns, out_hpf,
+                "muted frame {frame_idx} should not be filtered by noise suppressor"
+            );
+        }
     }
 }
