@@ -34,12 +34,18 @@ pub(crate) fn compute_frequency_response(
     for (h_p, h2_p) in h[..num_partitions].iter().zip(h2.iter_mut()) {
         for h_p_ch in &h_p[..num_render_channels] {
             // Vectorized: power spectrum + elementwise max for bins [0..64]
-            backend.power_spectrum(
-                &h_p_ch.re[..FFT_LENGTH_BY_2],
-                &h_p_ch.im[..FFT_LENGTH_BY_2],
-                &mut power,
-            );
-            backend.elementwise_max(&h2_p[..FFT_LENGTH_BY_2], &power, &mut maxed);
+            // SAFETY: every slice is FFT_LENGTH_BY_2 long.
+            unsafe {
+                backend.power_spectrum(
+                    &h_p_ch.re[..FFT_LENGTH_BY_2],
+                    &h_p_ch.im[..FFT_LENGTH_BY_2],
+                    &mut power,
+                );
+            }
+            // SAFETY: every slice is FFT_LENGTH_BY_2 long.
+            unsafe {
+                backend.elementwise_max(&h2_p[..FFT_LENGTH_BY_2], &power, &mut maxed);
+            }
             h2_p[..FFT_LENGTH_BY_2].copy_from_slice(&maxed);
             // Scalar tail: bin 64 (Nyquist)
             let t = h_p_ch.re[FFT_LENGTH_BY_2] * h_p_ch.re[FFT_LENGTH_BY_2]
@@ -66,14 +72,17 @@ pub(crate) fn adapt_partitions(
             .zip(render_buffer_data[index].iter())
         {
             // Vectorized: conjugate complex multiply-accumulate for bins [0..64]
-            backend.complex_multiply_accumulate(
-                &x_p_ch.re[..FFT_LENGTH_BY_2],
-                &x_p_ch.im[..FFT_LENGTH_BY_2],
-                &g.re[..FFT_LENGTH_BY_2],
-                &g.im[..FFT_LENGTH_BY_2],
-                &mut h_p_ch.re[..FFT_LENGTH_BY_2],
-                &mut h_p_ch.im[..FFT_LENGTH_BY_2],
-            );
+            // SAFETY: every slice is FFT_LENGTH_BY_2 long.
+            unsafe {
+                backend.complex_multiply_accumulate(
+                    &x_p_ch.re[..FFT_LENGTH_BY_2],
+                    &x_p_ch.im[..FFT_LENGTH_BY_2],
+                    &g.re[..FFT_LENGTH_BY_2],
+                    &g.im[..FFT_LENGTH_BY_2],
+                    &mut h_p_ch.re[..FFT_LENGTH_BY_2],
+                    &mut h_p_ch.im[..FFT_LENGTH_BY_2],
+                );
+            }
             // Scalar tail: bin 64 (Nyquist)
             let k = FFT_LENGTH_BY_2;
             h_p_ch.re[k] += x_p_ch.re[k] * g.re[k] + x_p_ch.im[k] * g.im[k];
@@ -106,14 +115,17 @@ pub(crate) fn apply_filter(
             .zip(render_buffer_data[index].iter())
         {
             // Vectorized: standard complex multiply-accumulate for bins [0..64]
-            backend.complex_multiply_accumulate_standard(
-                &x_p_ch.re[..FFT_LENGTH_BY_2],
-                &x_p_ch.im[..FFT_LENGTH_BY_2],
-                &h_p_ch.re[..FFT_LENGTH_BY_2],
-                &h_p_ch.im[..FFT_LENGTH_BY_2],
-                &mut s.re[..FFT_LENGTH_BY_2],
-                &mut s.im[..FFT_LENGTH_BY_2],
-            );
+            // SAFETY: every slice is FFT_LENGTH_BY_2 long.
+            unsafe {
+                backend.complex_multiply_accumulate_standard(
+                    &x_p_ch.re[..FFT_LENGTH_BY_2],
+                    &x_p_ch.im[..FFT_LENGTH_BY_2],
+                    &h_p_ch.re[..FFT_LENGTH_BY_2],
+                    &h_p_ch.im[..FFT_LENGTH_BY_2],
+                    &mut s.re[..FFT_LENGTH_BY_2],
+                    &mut s.im[..FFT_LENGTH_BY_2],
+                );
+            }
             // Scalar tail: bin 64 (Nyquist)
             let k = FFT_LENGTH_BY_2;
             s.re[k] += x_p_ch.re[k] * h_p_ch.re[k] - x_p_ch.im[k] * h_p_ch.im[k];

@@ -12,15 +12,20 @@ mod sse2;
 mod avx2;
 
 /// Available SIMD backends, selected at runtime based on CPU features.
+///
+/// A value proves that the CPU supports its backend. Outside this crate, only
+/// [`detect_backend`] and [`available_backends`] create `Sse2` and `Avx2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimdBackend {
     /// Scalar fallback — works on all platforms.
     Scalar,
     /// x86/x86_64 SSE2 (128-bit, 4 floats at a time).
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[non_exhaustive]
     Sse2,
     /// x86/x86_64 AVX2 + FMA (256-bit, 8 floats at a time).
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[non_exhaustive]
     Avx2,
     /// ARM aarch64 NEON (128-bit, 4 floats at a time).
     #[cfg(target_arch = "aarch64")]
@@ -41,42 +46,47 @@ impl SimdBackend {
         }
     }
 
-    /// Compute the dot product of two float slices.
+    /// Compute the dot product of two float slices: `sum of a[i]*b[i]`.
     ///
-    /// `a` and `b` must have the same length. Returns `sum of a[i]*b[i]`.
-    pub fn dot_product(self, a: &[f32], b: &[f32]) -> f32 {
+    /// # Safety
+    ///
+    /// `a` and `b` must have the same length.
+    pub unsafe fn dot_product(self, a: &[f32], b: &[f32]) -> f32 {
         debug_assert_eq!(a.len(), b.len());
         match self {
             Self::Scalar => fallback::dot_product(a, b),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe { sse2::dot_product(a, b) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe { avx2::dot_product(a, b) },
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is always available on aarch64.
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe { neon::dot_product(a, b) },
         }
     }
 
     /// Compute two dot products in parallel (for sinc resampler convolution).
     ///
-    /// Returns (dot(input, k1), dot(input, k2)). All slices must have the
-    /// same length.
-    pub fn dual_dot_product(self, input: &[f32], k1: &[f32], k2: &[f32]) -> (f32, f32) {
+    /// Returns (dot(input, k1), dot(input, k2)).
+    ///
+    /// # Safety
+    ///
+    /// All slices must have the same length.
+    pub unsafe fn dual_dot_product(self, input: &[f32], k1: &[f32], k2: &[f32]) -> (f32, f32) {
         debug_assert_eq!(input.len(), k1.len());
         debug_assert_eq!(input.len(), k2.len());
         match self {
             Self::Scalar => fallback::dual_dot_product(input, k1, k2),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe { sse2::dual_dot_product(input, k1, k2) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe { avx2::dual_dot_product(input, k1, k2) },
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is always available on aarch64.
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe { neon::dual_dot_product(input, k1, k2) },
         }
     }
@@ -90,7 +100,11 @@ impl SimdBackend {
     /// rounding behavior exactly.
     ///
     /// The scalar fallback interpolates in `f64` matching C++ `Convolve_C`.
-    pub fn convolve_sinc(
+    ///
+    /// # Safety
+    ///
+    /// All slices must have the same length.
+    pub unsafe fn convolve_sinc(
         self,
         input: &[f32],
         k1: &[f32],
@@ -102,17 +116,17 @@ impl SimdBackend {
         match self {
             Self::Scalar => fallback::convolve_sinc(input, k1, k2, kernel_interpolation_factor),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe {
                 sse2::convolve_sinc(input, k1, k2, kernel_interpolation_factor)
             },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe {
                 avx2::convolve_sinc(input, k1, k2, kernel_interpolation_factor)
             },
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is always available on aarch64.
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe {
                 neon::convolve_sinc(input, k1, k2, kernel_interpolation_factor)
             },
@@ -121,20 +135,22 @@ impl SimdBackend {
 
     /// Element-wise multiply-accumulate: `acc[i] += a[i] * b[i]`
     ///
+    /// # Safety
+    ///
     /// `acc`, `a`, and `b` must have the same length.
-    pub fn multiply_accumulate(self, acc: &mut [f32], a: &[f32], b: &[f32]) {
+    pub unsafe fn multiply_accumulate(self, acc: &mut [f32], a: &[f32], b: &[f32]) {
         debug_assert_eq!(acc.len(), a.len());
         debug_assert_eq!(acc.len(), b.len());
         match self {
             Self::Scalar => fallback::multiply_accumulate(acc, a, b),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe { sse2::multiply_accumulate(acc, a, b) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe { avx2::multiply_accumulate(acc, a, b) },
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is always available on aarch64.
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe { neon::multiply_accumulate(acc, a, b) },
         }
     }
@@ -144,13 +160,13 @@ impl SimdBackend {
         match self {
             Self::Scalar => fallback::sum(x),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Sse2 after confirming sse2 support.
+            // SAFETY: only detection creates Sse2.
             Self::Sse2 => unsafe { sse2::sum(x) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: detect_backend() only returns Avx2 after confirming avx2+fma support.
+            // SAFETY: only detection creates Avx2.
             Self::Avx2 => unsafe { avx2::sum(x) },
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is always available on aarch64.
+            // SAFETY: aarch64 always has NEON.
             Self::Neon => unsafe { neon::sum(x) },
         }
     }
@@ -160,94 +176,122 @@ impl SimdBackend {
         match self {
             Self::Scalar => fallback::elementwise_sqrt(x),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Sse2.
             Self::Sse2 => unsafe { sse2::elementwise_sqrt(x) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Avx2.
             Self::Avx2 => unsafe { avx2::elementwise_sqrt(x) },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: aarch64 always has NEON.
             Self::Neon => unsafe { neon::elementwise_sqrt(x) },
         }
     }
 
     /// Elementwise vector multiplication: `z[i] = x[i] * y[i]`
     ///
+    /// # Safety
+    ///
     /// `x`, `y`, and `z` must have the same length.
-    pub fn elementwise_multiply(self, x: &[f32], y: &[f32], z: &mut [f32]) {
+    pub unsafe fn elementwise_multiply(self, x: &[f32], y: &[f32], z: &mut [f32]) {
         debug_assert_eq!(x.len(), y.len());
         debug_assert_eq!(x.len(), z.len());
         match self {
             Self::Scalar => fallback::elementwise_multiply(x, y, z),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe { sse2::elementwise_multiply(x, y, z) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe { avx2::elementwise_multiply(x, y, z) },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe { neon::elementwise_multiply(x, y, z) },
         }
     }
 
     /// Elementwise accumulate: `z[i] += x[i]`
     ///
+    /// # Safety
+    ///
     /// `x` and `z` must have the same length.
-    pub fn elementwise_accumulate(self, x: &[f32], z: &mut [f32]) {
+    pub unsafe fn elementwise_accumulate(self, x: &[f32], z: &mut [f32]) {
         debug_assert_eq!(x.len(), z.len());
         match self {
             Self::Scalar => fallback::elementwise_accumulate(x, z),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe { sse2::elementwise_accumulate(x, z) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe { avx2::elementwise_accumulate(x, z) },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe { neon::elementwise_accumulate(x, z) },
         }
     }
 
     /// Compute the power spectrum: `out[i] = re[i]^2 + im[i]^2`
     ///
+    /// # Safety
+    ///
     /// `re`, `im`, and `out` must have the same length.
-    pub fn power_spectrum(self, re: &[f32], im: &[f32], out: &mut [f32]) {
+    pub unsafe fn power_spectrum(self, re: &[f32], im: &[f32], out: &mut [f32]) {
         debug_assert_eq!(re.len(), im.len());
         debug_assert_eq!(re.len(), out.len());
         match self {
             Self::Scalar => fallback::power_spectrum(re, im, out),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe { sse2::power_spectrum(re, im, out) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe { avx2::power_spectrum(re, im, out) },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe { neon::power_spectrum(re, im, out) },
         }
     }
 
     /// Elementwise minimum: `out[i] = min(a[i], b[i])`
     ///
+    /// # Safety
+    ///
     /// `a`, `b`, and `out` must have the same length.
-    pub fn elementwise_min(self, a: &[f32], b: &[f32], out: &mut [f32]) {
+    pub unsafe fn elementwise_min(self, a: &[f32], b: &[f32], out: &mut [f32]) {
         debug_assert_eq!(a.len(), b.len());
         debug_assert_eq!(a.len(), out.len());
         match self {
             Self::Scalar => fallback::elementwise_min(a, b, out),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe { sse2::elementwise_min(a, b, out) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe { avx2::elementwise_min(a, b, out) },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe { neon::elementwise_min(a, b, out) },
         }
     }
 
     /// Elementwise maximum: `out[i] = max(a[i], b[i])`
     ///
+    /// # Safety
+    ///
     /// `a`, `b`, and `out` must have the same length.
-    pub fn elementwise_max(self, a: &[f32], b: &[f32], out: &mut [f32]) {
+    pub unsafe fn elementwise_max(self, a: &[f32], b: &[f32], out: &mut [f32]) {
         debug_assert_eq!(a.len(), b.len());
         debug_assert_eq!(a.len(), out.len());
         match self {
             Self::Scalar => fallback::elementwise_max(a, b, out),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe { sse2::elementwise_max(a, b, out) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe { avx2::elementwise_max(a, b, out) },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe { neon::elementwise_max(a, b, out) },
         }
     }
@@ -256,8 +300,10 @@ impl SimdBackend {
     ///   `acc_re[i] += x_re[i]*h_re[i] + x_im[i]*h_im[i]`
     ///   `acc_im[i] += x_re[i]*h_im[i] - x_im[i]*h_re[i]`
     ///
+    /// # Safety
+    ///
     /// All slices must have the same length.
-    pub fn complex_multiply_accumulate(
+    pub unsafe fn complex_multiply_accumulate(
         self,
         x_re: &[f32],
         x_im: &[f32],
@@ -276,14 +322,17 @@ impl SimdBackend {
                 fallback::complex_multiply_accumulate(x_re, x_im, h_re, h_im, acc_re, acc_im);
             }
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe {
                 sse2::complex_multiply_accumulate(x_re, x_im, h_re, h_im, acc_re, acc_im);
             },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe {
                 avx2::complex_multiply_accumulate(x_re, x_im, h_re, h_im, acc_re, acc_im);
             },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe {
                 neon::complex_multiply_accumulate(x_re, x_im, h_re, h_im, acc_re, acc_im);
             },
@@ -293,8 +342,10 @@ impl SimdBackend {
     ///   `acc_re[i] += x_re[i]*h_re[i] - x_im[i]*h_im[i]`
     ///   `acc_im[i] += x_re[i]*h_im[i] + x_im[i]*h_re[i]`
     ///
+    /// # Safety
+    ///
     /// All slices must have the same length.
-    pub fn complex_multiply_accumulate_standard(
+    pub unsafe fn complex_multiply_accumulate_standard(
         self,
         x_re: &[f32],
         x_im: &[f32],
@@ -315,14 +366,17 @@ impl SimdBackend {
                 );
             }
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Sse2, and the caller keeps lengths equal.
             Self::Sse2 => unsafe {
                 sse2::complex_multiply_accumulate_standard(x_re, x_im, h_re, h_im, acc_re, acc_im);
             },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            // SAFETY: only detection creates Avx2, and the caller keeps lengths equal.
             Self::Avx2 => unsafe {
                 avx2::complex_multiply_accumulate_standard(x_re, x_im, h_re, h_im, acc_re, acc_im);
             },
             #[cfg(target_arch = "aarch64")]
+            // SAFETY: aarch64 always has NEON, and the caller keeps lengths equal.
             Self::Neon => unsafe {
                 neon::complex_multiply_accumulate_standard(x_re, x_im, h_re, h_im, acc_re, acc_im);
             },
@@ -426,7 +480,7 @@ mod tests {
         let ops = detect_backend();
         let a = [1.0f32, 2.0, 3.0, 4.0];
         let b = [5.0f32, 6.0, 7.0, 8.0];
-        let result = ops.dot_product(&a, &b);
+        let result = unsafe { ops.dot_product(&a, &b) };
         // 1*5 + 2*6 + 3*7 + 4*8 = 5 + 12 + 21 + 32 = 70
         assert!((result - 70.0).abs() < 1e-6);
     }
@@ -437,7 +491,7 @@ mod tests {
         let input = [1.0f32, 2.0, 3.0, 4.0];
         let k1 = [1.0f32, 0.0, 1.0, 0.0];
         let k2 = [0.0f32, 1.0, 0.0, 1.0];
-        let (d1, d2) = ops.dual_dot_product(&input, &k1, &k2);
+        let (d1, d2) = unsafe { ops.dual_dot_product(&input, &k1, &k2) };
         assert!((d1 - 4.0).abs() < 1e-6);
         assert!((d2 - 6.0).abs() < 1e-6);
     }
@@ -448,7 +502,9 @@ mod tests {
         let mut acc = [10.0f32, 20.0, 30.0, 40.0];
         let a = [1.0f32, 2.0, 3.0, 4.0];
         let b = [5.0f32, 6.0, 7.0, 8.0];
-        ops.multiply_accumulate(&mut acc, &a, &b);
+        unsafe {
+            ops.multiply_accumulate(&mut acc, &a, &b);
+        }
         assert!((acc[0] - 15.0).abs() < 1e-6);
         assert!((acc[1] - 32.0).abs() < 1e-6);
         assert!((acc[2] - 51.0).abs() < 1e-6);
@@ -465,9 +521,9 @@ mod tests {
     #[test]
     fn test_empty_slices() {
         let ops = detect_backend();
-        assert_eq!(ops.dot_product(&[], &[]), 0.0);
+        assert_eq!(unsafe { ops.dot_product(&[], &[]) }, 0.0);
         assert_eq!(ops.sum(&[]), 0.0);
-        let (d1, d2) = ops.dual_dot_product(&[], &[], &[]);
+        let (d1, d2) = unsafe { ops.dual_dot_product(&[], &[], &[]) };
         assert_eq!(d1, 0.0);
         assert_eq!(d2, 0.0);
     }
@@ -485,8 +541,8 @@ mod tests {
                 let a: Vec<f32> = (0..size).map(|i| (i as f32) * 0.01).collect();
                 let b: Vec<f32> = (0..size).map(|i| 1.0 - (i as f32) * 0.005).collect();
 
-                let scalar_result = scalar.dot_product(&a, &b);
-                let simd_result = backend.dot_product(&a, &b);
+                let scalar_result = unsafe { scalar.dot_product(&a, &b) };
+                let simd_result = unsafe { backend.dot_product(&a, &b) };
 
                 assert!(
                     (scalar_result - simd_result).abs() < 1e-3,
@@ -510,8 +566,8 @@ mod tests {
                 let k1: Vec<f32> = (0..size).map(|i| 1.0 - (i as f32) * 0.003).collect();
                 let k2: Vec<f32> = (0..size).map(|i| 0.5 + (i as f32) * 0.002).collect();
 
-                let (s1, s2) = scalar.dual_dot_product(&input, &k1, &k2);
-                let (d1, d2) = backend.dual_dot_product(&input, &k1, &k2);
+                let (s1, s2) = unsafe { scalar.dual_dot_product(&input, &k1, &k2) };
+                let (d1, d2) = unsafe { backend.dual_dot_product(&input, &k1, &k2) };
 
                 assert!(
                     (s1 - d1).abs() < 1e-3,
@@ -542,8 +598,12 @@ mod tests {
                 let mut acc_scalar: Vec<f32> = (0..size).map(|i| (i as f32) * 0.1).collect();
                 let mut acc_simd = acc_scalar.clone();
 
-                scalar.multiply_accumulate(&mut acc_scalar, &a, &b);
-                backend.multiply_accumulate(&mut acc_simd, &a, &b);
+                unsafe {
+                    scalar.multiply_accumulate(&mut acc_scalar, &a, &b);
+                }
+                unsafe {
+                    backend.multiply_accumulate(&mut acc_simd, &a, &b);
+                }
 
                 for i in 0..size {
                     assert!(
@@ -604,7 +664,9 @@ mod tests {
         let x = [1.0f32, 2.0, 3.0, 4.0, 5.0];
         let y = [5.0f32, 4.0, 3.0, 2.0, 1.0];
         let mut z = [0.0f32; 5];
-        ops.elementwise_multiply(&x, &y, &mut z);
+        unsafe {
+            ops.elementwise_multiply(&x, &y, &mut z);
+        }
         assert!((z[0] - 5.0).abs() < 1e-6);
         assert!((z[1] - 8.0).abs() < 1e-6);
         assert!((z[2] - 9.0).abs() < 1e-6);
@@ -626,8 +688,12 @@ mod tests {
                 let mut z_scalar = vec![0.0f32; size];
                 let mut z_simd = vec![0.0f32; size];
 
-                scalar.elementwise_multiply(&x, &y, &mut z_scalar);
-                backend.elementwise_multiply(&x, &y, &mut z_simd);
+                unsafe {
+                    scalar.elementwise_multiply(&x, &y, &mut z_scalar);
+                }
+                unsafe {
+                    backend.elementwise_multiply(&x, &y, &mut z_simd);
+                }
 
                 for i in 0..size {
                     assert!(
@@ -647,7 +713,9 @@ mod tests {
         let ops = detect_backend();
         let x = [1.0f32, 2.0, 3.0, 4.0, 5.0];
         let mut z = [10.0f32, 20.0, 30.0, 40.0, 50.0];
-        ops.elementwise_accumulate(&x, &mut z);
+        unsafe {
+            ops.elementwise_accumulate(&x, &mut z);
+        }
         assert!((z[0] - 11.0).abs() < 1e-6);
         assert!((z[1] - 22.0).abs() < 1e-6);
         assert!((z[2] - 33.0).abs() < 1e-6);
@@ -668,8 +736,12 @@ mod tests {
                 let mut z_scalar: Vec<f32> = (0..size).map(|i| (i as f32) * 0.1).collect();
                 let mut z_simd = z_scalar.clone();
 
-                scalar.elementwise_accumulate(&x, &mut z_scalar);
-                backend.elementwise_accumulate(&x, &mut z_simd);
+                unsafe {
+                    scalar.elementwise_accumulate(&x, &mut z_scalar);
+                }
+                unsafe {
+                    backend.elementwise_accumulate(&x, &mut z_simd);
+                }
 
                 for i in 0..size {
                     assert!(
@@ -690,7 +762,9 @@ mod tests {
         let re = [3.0f32, 0.0, 1.0, 2.0, 5.0];
         let im = [4.0f32, 1.0, 0.0, 3.0, 12.0];
         let mut out = [0.0f32; 5];
-        ops.power_spectrum(&re, &im, &mut out);
+        unsafe {
+            ops.power_spectrum(&re, &im, &mut out);
+        }
         assert!((out[0] - 25.0).abs() < 1e-6); // 9 + 16
         assert!((out[1] - 1.0).abs() < 1e-6); // 0 + 1
         assert!((out[2] - 1.0).abs() < 1e-6); // 1 + 0
@@ -712,8 +786,12 @@ mod tests {
                 let mut out_scalar = vec![0.0f32; size];
                 let mut out_simd = vec![0.0f32; size];
 
-                scalar.power_spectrum(&re, &im, &mut out_scalar);
-                backend.power_spectrum(&re, &im, &mut out_simd);
+                unsafe {
+                    scalar.power_spectrum(&re, &im, &mut out_scalar);
+                }
+                unsafe {
+                    backend.power_spectrum(&re, &im, &mut out_simd);
+                }
 
                 for i in 0..size {
                     assert!(
@@ -734,7 +812,9 @@ mod tests {
         let a = [1.0f32, 5.0, 3.0, 8.0, 2.0];
         let b = [4.0f32, 2.0, 7.0, 1.0, 9.0];
         let mut out = [0.0f32; 5];
-        ops.elementwise_min(&a, &b, &mut out);
+        unsafe {
+            ops.elementwise_min(&a, &b, &mut out);
+        }
         assert_eq!(out, [1.0, 2.0, 3.0, 1.0, 2.0]);
     }
 
@@ -752,8 +832,12 @@ mod tests {
                 let mut out_scalar = vec![0.0f32; size];
                 let mut out_simd = vec![0.0f32; size];
 
-                scalar.elementwise_min(&a, &b, &mut out_scalar);
-                backend.elementwise_min(&a, &b, &mut out_simd);
+                unsafe {
+                    scalar.elementwise_min(&a, &b, &mut out_scalar);
+                }
+                unsafe {
+                    backend.elementwise_min(&a, &b, &mut out_simd);
+                }
 
                 for i in 0..size {
                     assert!(
@@ -774,7 +858,9 @@ mod tests {
         let a = [1.0f32, 5.0, 3.0, 8.0, 2.0];
         let b = [4.0f32, 2.0, 7.0, 1.0, 9.0];
         let mut out = [0.0f32; 5];
-        ops.elementwise_max(&a, &b, &mut out);
+        unsafe {
+            ops.elementwise_max(&a, &b, &mut out);
+        }
         assert_eq!(out, [4.0, 5.0, 7.0, 8.0, 9.0]);
     }
 
@@ -792,8 +878,12 @@ mod tests {
                 let mut out_scalar = vec![0.0f32; size];
                 let mut out_simd = vec![0.0f32; size];
 
-                scalar.elementwise_max(&a, &b, &mut out_scalar);
-                backend.elementwise_max(&a, &b, &mut out_simd);
+                unsafe {
+                    scalar.elementwise_max(&a, &b, &mut out_scalar);
+                }
+                unsafe {
+                    backend.elementwise_max(&a, &b, &mut out_simd);
+                }
 
                 for i in 0..size {
                     assert!(
@@ -820,7 +910,9 @@ mod tests {
         let h_im = [4.0f32];
         let mut acc_re = [0.0f32];
         let mut acc_im = [0.0f32];
-        ops.complex_multiply_accumulate(&x_re, &x_im, &h_re, &h_im, &mut acc_re, &mut acc_im);
+        unsafe {
+            ops.complex_multiply_accumulate(&x_re, &x_im, &h_re, &h_im, &mut acc_re, &mut acc_im);
+        }
         assert!((acc_re[0] - 11.0).abs() < 1e-6);
         assert!((acc_im[0] - (-2.0)).abs() < 1e-6);
     }
@@ -844,22 +936,26 @@ mod tests {
                 let mut acc_re_simd = acc_re_scalar.clone();
                 let mut acc_im_simd = acc_im_scalar.clone();
 
-                scalar.complex_multiply_accumulate(
-                    &x_re,
-                    &x_im,
-                    &h_re,
-                    &h_im,
-                    &mut acc_re_scalar,
-                    &mut acc_im_scalar,
-                );
-                backend.complex_multiply_accumulate(
-                    &x_re,
-                    &x_im,
-                    &h_re,
-                    &h_im,
-                    &mut acc_re_simd,
-                    &mut acc_im_simd,
-                );
+                unsafe {
+                    scalar.complex_multiply_accumulate(
+                        &x_re,
+                        &x_im,
+                        &h_re,
+                        &h_im,
+                        &mut acc_re_scalar,
+                        &mut acc_im_scalar,
+                    );
+                }
+                unsafe {
+                    backend.complex_multiply_accumulate(
+                        &x_re,
+                        &x_im,
+                        &h_re,
+                        &h_im,
+                        &mut acc_re_simd,
+                        &mut acc_im_simd,
+                    );
+                }
 
                 for i in 0..size {
                     assert!(
@@ -893,14 +989,16 @@ mod tests {
         let h_im = [4.0f32];
         let mut acc_re = [0.0f32];
         let mut acc_im = [0.0f32];
-        ops.complex_multiply_accumulate_standard(
-            &x_re,
-            &x_im,
-            &h_re,
-            &h_im,
-            &mut acc_re,
-            &mut acc_im,
-        );
+        unsafe {
+            ops.complex_multiply_accumulate_standard(
+                &x_re,
+                &x_im,
+                &h_re,
+                &h_im,
+                &mut acc_re,
+                &mut acc_im,
+            );
+        }
         assert!((acc_re[0] - (-5.0)).abs() < 1e-6);
         assert!((acc_im[0] - 10.0).abs() < 1e-6);
     }
@@ -924,22 +1022,26 @@ mod tests {
                 let mut acc_re_simd = acc_re_scalar.clone();
                 let mut acc_im_simd = acc_im_scalar.clone();
 
-                scalar.complex_multiply_accumulate_standard(
-                    &x_re,
-                    &x_im,
-                    &h_re,
-                    &h_im,
-                    &mut acc_re_scalar,
-                    &mut acc_im_scalar,
-                );
-                backend.complex_multiply_accumulate_standard(
-                    &x_re,
-                    &x_im,
-                    &h_re,
-                    &h_im,
-                    &mut acc_re_simd,
-                    &mut acc_im_simd,
-                );
+                unsafe {
+                    scalar.complex_multiply_accumulate_standard(
+                        &x_re,
+                        &x_im,
+                        &h_re,
+                        &h_im,
+                        &mut acc_re_scalar,
+                        &mut acc_im_scalar,
+                    );
+                }
+                unsafe {
+                    backend.complex_multiply_accumulate_standard(
+                        &x_re,
+                        &x_im,
+                        &h_re,
+                        &h_im,
+                        &mut acc_re_simd,
+                        &mut acc_im_simd,
+                    );
+                }
 
                 for i in 0..size {
                     assert!(
