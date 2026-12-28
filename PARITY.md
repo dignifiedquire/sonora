@@ -45,9 +45,8 @@ reach:
    before it.
 6. **Emulated mic gain.** Fixed in #80. A change of the emulated analog level
    counts as an input volume change, as upstream.
-7. **Transparent mode.** `TransparentModeType::Hmm` applies only to the mono
-   AEC3 configuration. After stereo render is detected, AEC3 falls back to the
-   legacy detector (`audio_processing_impl.rs:1333`).
+7. **Transparent mode.** Fixed in #81. `TransparentModeType::Hmm` also applies
+   to the multichannel AEC3 configuration, as upstream's field trial does.
 8. **Muted output.** Noise suppression is not told when the capture output is
    unused. Upstream skips filtering then, so the first frames after unmuting
    differ.
@@ -102,7 +101,7 @@ header since M145. Every AEC3 module is ported.
 | Feature | Status | Notes |
 |---|---|---|
 | Config, validation, multichannel default | Ported | |
-| `transparent_mode` (sonora only, replaces a field trial) | Ported with deviation | Summary item 7. |
+| `transparent_mode` (sonora only, replaces a field trial) | Ported | Applies to mono and multichannel render, as the field trial does. Summary item 7, fixed in #81. |
 | Stereo detection and config switching | Ported | |
 | Render high-pass filter, capture delay, saturation detection | Ported | |
 | Metrics: ERL, ERLE, delay | Ported | |

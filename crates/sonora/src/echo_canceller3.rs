@@ -714,9 +714,15 @@ impl EchoCanceller3 {
 
     /// Returns whether stereo render processing is active (for testing).
     #[cfg(test)]
-    fn stereo_render_processing_active_for_testing(&self) -> bool {
+    pub(crate) fn stereo_render_processing_active_for_testing(&self) -> bool {
         self.multichannel_content_detector
             .is_proper_multi_channel_content_detected()
+    }
+
+    /// Returns the active AEC3 configuration (for testing).
+    #[cfg(test)]
+    pub(crate) fn active_config(&self) -> &EchoCanceller3Config {
+        self.config_selector.active_config()
     }
 }
 

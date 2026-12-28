@@ -1333,7 +1333,11 @@ impl AudioProcessingImpl {
         // caller's config applies to mono and multichannel render alike.
         let multichannel_config = match self.echo_canceller3_config {
             Some(_) => None,
-            None => Some(EchoCanceller3Config::create_default_multichannel_config()),
+            None => {
+                let mut mc = EchoCanceller3Config::create_default_multichannel_config();
+                mc.echo_removal_control.transparent_mode = ec.transparent_mode;
+                Some(mc)
+            }
         };
 
         self.submodules.echo_controller = Some(EchoCanceller3::new(
@@ -1763,5 +1767,56 @@ mod tests {
         // until the next process_stream() computes a fresh one.
         apm.set_applied_input_volume(180);
         assert_eq!(apm.recommended_input_volume(), None);
+    }
+
+    #[test]
+    fn transparent_mode_preserved_after_stereo_render_detection() {
+        use sonora_aec3::config::TransparentModeType;
+
+        use crate::config::Pipeline;
+
+        let config = Config {
+            pipeline: Pipeline {
+                multi_channel_render: true,
+                ..Default::default()
+            },
+            echo_canceller: Some(EchoCanceller {
+                transparent_mode: TransparentModeType::Hmm,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut apm = AudioProcessingImpl::with_config(config);
+        let render_cfg = StreamConfig::new(16000, 2);
+        let capture_cfg = StreamConfig::new(16000, 1);
+        let left = [0.25f32; 160];
+        let right = [-0.25f32; 160];
+        let mut out_l = [0.0f32; 160];
+        let mut out_r = [0.0f32; 160];
+        let cap = [0.0f32; 160];
+        let mut cap_out = [0.0f32; 160];
+
+        // Feed distinct stereo render frames long enough for
+        // MultiChannelContentDetector (2s hysteresis) to switch ConfigSelector
+        // to multichannel_config.
+        for _ in 0..250 {
+            apm.process_reverse_stream(
+                &[&left, &right],
+                &render_cfg,
+                &render_cfg,
+                &mut [&mut out_l, &mut out_r],
+            );
+            apm.process_stream(&[&cap], &capture_cfg, &capture_cfg, &mut [&mut cap_out]);
+        }
+
+        let ec = apm.submodules.echo_controller.as_ref().unwrap();
+        assert!(
+            ec.stereo_render_processing_active_for_testing(),
+            "expected stereo render detection to switch to multichannel config"
+        );
+        assert_eq!(
+            ec.active_config().echo_removal_control.transparent_mode,
+            TransparentModeType::Hmm
+        );
     }
 }
