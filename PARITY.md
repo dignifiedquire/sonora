@@ -47,9 +47,8 @@ reach:
    counts as an input volume change, as upstream.
 7. **Transparent mode.** Fixed in #81. `TransparentModeType::Hmm` also applies
    to the multichannel AEC3 configuration, as upstream's field trial does.
-8. **Muted output.** Noise suppression is not told when the capture output is
-   unused. Upstream skips filtering then, so the first frames after unmuting
-   differ.
+8. **Muted output.** Fixed in #82. Noise suppression skips filtering while the
+   capture output is unused, as upstream.
 9. **Numerics.** The RNN VAD's pffft is scalar where upstream uses SSE or NEON.
    Some AVX2 and NEON kernels place fused multiply-adds differently from
    upstream. 32-bit ARM runs scalar code. These cause rounding differences
@@ -79,7 +78,7 @@ of 0.2 and a low-frequency test signal (`crates/sonora-bench/tests/cpp_compariso
 | `ProcessStream`, `ProcessReverseStream` (i16 and f32) | Ported | |
 | `AnalyzeReverseStream` | Missing | Exists privately. |
 | `num_input_channels` and the other stream-state queries, `proc_split_sample_rate_hz` | Missing | Exist privately. `proc_sample_rate_hz` is public. |
-| `set_output_will_be_muted` | Ported with deviation | `set_capture_output_used`, applied on the next frame. Summary item 8. |
+| `set_output_will_be_muted` | Ported | `set_capture_output_used`, applied on the next frame. Summary item 8, fixed in #82. |
 | `set_stream_analog_level`, `recommended_stream_analog_level` | Ported | Setting a level clears the previous recommendation, as upstream, since #80. |
 | `set_stream_delay_ms` | Ported | |
 | `set_stream_key_pressed` | Missing | Upstream only records it in AEC dumps. |
@@ -133,7 +132,7 @@ header since M145. Every AEC3 module is ported.
 | Suppression levels and parameters | Ported | |
 | Single-channel suppressor | Ported | Upstream has no SIMD here. |
 | Multi-channel suppression | Ported with deviation | Summary item 2. |
-| Skipping work while output is unused | Ported with deviation | Summary item 8. |
+| Skipping work while output is unused | Ported | Summary item 8, fixed in #82. |
 | `analyze_linear_aec_output_when_available` | Ported with deviation | Summary item 5. |
 
 ## Shared code, FFTs and SIMD
