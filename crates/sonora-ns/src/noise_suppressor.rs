@@ -328,6 +328,12 @@ impl NoiseSuppressor {
         self.capture_output_used = capture_output_used;
     }
 
+    /// Returns whether the capture output is used, as last set by
+    /// [`set_capture_output_usage()`](Self::set_capture_output_usage).
+    pub fn is_capture_output_used(&self) -> bool {
+        self.capture_output_used
+    }
+
     /// Create a noise suppressor with the given suppression level.
     pub fn with_level(level: SuppressionLevel) -> Self {
         Self::new(NsConfig {
