@@ -313,6 +313,9 @@ impl AudioProcessingImpl {
             .applied_input_volume
             .is_some_and(|prev| prev != volume);
         self.capture.applied_input_volume = Some(volume);
+        // Invalidate any previously recommended input volume; it will be
+        // recomputed by `process_capture_stream_locked()`.
+        self.capture.recommended_input_volume = None;
     }
 
     /// Returns the recommended input volume from AGC2.
@@ -503,28 +506,34 @@ impl AudioProcessingImpl {
         self.empty_queued_render_audio();
         self.handle_capture_runtime_settings();
 
-        let capture_buffer = self.capture.capture_audio.as_mut().unwrap();
-
         // Phase 1: Full-band high-pass filter (before splitting).
         if hpf_runs_in_full_band(&self.config)
             && let Some(hpf) = &mut self.submodules.high_pass_filter
         {
+            let capture_buffer = self.capture.capture_audio.as_mut().unwrap();
             hpf.process(capture_buffer, false);
         }
 
         // Phase 1b: Pre-level adjustment.
-        if let Some(adjuster) = &mut self.submodules.capture_levels_adjuster {
-            let emulation_enabled = self
-                .config
-                .capture_level_adjustment
+        let emulated_level =
+            self.submodules
+                .capture_levels_adjuster
                 .as_ref()
-                .is_some_and(|cla| cla.analog_mic_gain_emulation.is_some());
-            if emulation_enabled {
-                // Feed the emulated analog gain level as the applied input
-                // volume.
-                let level = adjuster.get_analog_mic_gain_level();
-                self.capture.applied_input_volume = Some(level);
-            }
+                .and_then(|adjuster| {
+                    self.config
+                        .capture_level_adjustment
+                        .as_ref()
+                        .and_then(|cla| cla.analog_mic_gain_emulation.as_ref())
+                        .map(|_| adjuster.get_analog_mic_gain_level())
+                });
+        if let Some(level) = emulated_level {
+            // Feed the emulated analog gain level through the same path as
+            // `set_stream_analog_level()` so `applied_input_volume_changed` is
+            // updated for AEC3 and AGC2.
+            self.set_applied_input_volume(level);
+        }
+        let capture_buffer = self.capture.capture_audio.as_mut().unwrap();
+        if let Some(adjuster) = &mut self.submodules.capture_levels_adjuster {
             adjuster.apply_pre_level_adjustment(capture_buffer);
         }
 
@@ -1669,5 +1678,90 @@ mod tests {
         apm.initialize_with_config(config);
         assert!(apm.capture.capture_audio.is_some());
         assert!(apm.render.render_audio.is_some());
+    }
+
+    #[test]
+    fn emulated_mic_gain_change_sets_applied_input_volume_changed() {
+        use std::array;
+        use std::f32::consts::PI;
+
+        use crate::config::{AdaptiveDigital, AnalogMicGainEmulation};
+
+        let config = Config {
+            capture_level_adjustment: Some(CaptureLevelAdjustment {
+                analog_mic_gain_emulation: Some(AnalogMicGainEmulation { initial_level: 255 }),
+                ..Default::default()
+            }),
+            echo_canceller: Some(EchoCanceller::default()),
+            gain_controller2: Some(GainController2 {
+                input_volume_controller: true,
+                adaptive_digital: Some(AdaptiveDigital::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut apm = AudioProcessingImpl::with_config(config);
+        let stream = StreamConfig::new(16000, 1);
+        // Full-scale 1 kHz signal passes the HPF and causes the input volume
+        // controller to reduce the recommended volume, updating the emulated
+        // mic gain.
+        let src_data: [f32; 160] = array::from_fn(|i| {
+            let phase = 2.0 * PI * 1000.0 * (i as f32) / 16000.0;
+            phase.sin().signum() * 1.0
+        });
+        let mut dst_data = [0.0f32; 160];
+
+        let mut saw_volume_change = false;
+        let mut prev_level = None;
+        for _ in 0..400 {
+            apm.process_stream(&[&src_data], &stream, &stream, &mut [&mut dst_data]);
+            let cur_level = apm.applied_input_volume();
+            if let (Some(prev), Some(cur)) = (prev_level, cur_level)
+                && prev != cur
+            {
+                assert!(
+                    apm.capture.applied_input_volume_changed,
+                    "expected applied_input_volume_changed=true when emulated level changed {prev} -> {cur}"
+                );
+                assert!(
+                    apm.capture.echo_path_gain_change,
+                    "expected echo_path_gain_change=true when emulated level changed {prev} -> {cur}"
+                );
+                saw_volume_change = true;
+                break;
+            }
+            prev_level = cur_level;
+        }
+        assert!(
+            saw_volume_change,
+            "expected clipping input to trigger at least one emulated analog gain adjustment"
+        );
+
+        // On a silent frame where the emulated level does not change, the flag
+        // must clear back to false.
+        let silence = [0.0f32; 160];
+        apm.process_stream(&[&silence], &stream, &stream, &mut [&mut dst_data]);
+        let level_before = apm.applied_input_volume();
+        apm.process_stream(&[&silence], &stream, &stream, &mut [&mut dst_data]);
+        assert_eq!(apm.applied_input_volume(), level_before);
+        assert!(!apm.capture.applied_input_volume_changed);
+    }
+
+    #[test]
+    fn set_applied_input_volume_invalidates_recommended_input_volume() {
+        let mut apm = AudioProcessingImpl::with_config(Config::default());
+        let stream = StreamConfig::new(16000, 1);
+        let src_data = [0.0f32; 160];
+        let mut dst_data = [0.0f32; 160];
+
+        apm.set_applied_input_volume(100);
+        apm.process_stream(&[&src_data], &stream, &stream, &mut [&mut dst_data]);
+        assert_eq!(apm.recommended_input_volume(), Some(100));
+
+        // Matches C++ AudioProcessingImpl::set_stream_analog_level_locked:
+        // updating the applied input volume invalidates any prior recommendation
+        // until the next process_stream() computes a fresh one.
+        apm.set_applied_input_volume(180);
+        assert_eq!(apm.recommended_input_volume(), None);
     }
 }
