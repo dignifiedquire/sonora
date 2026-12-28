@@ -1618,6 +1618,48 @@ mod tests {
     }
 
     #[test]
+    fn process_stream_rejects_out_of_range_num_channels() {
+        let apm = wap_create();
+        assert!(!apm.is_null());
+
+        let valid = WapStreamConfig {
+            sample_rate_hz: 16000,
+            num_channels: 1,
+        };
+        let src = [0i16; 160];
+        let mut dest = [0i16; 160];
+        let src_data = [0.0f32; 160];
+        let src_ptrs: [*const f32; 1] = [src_data.as_ptr()];
+        let mut dest_data = [0.0f32; 160];
+        let dest_ptrs: [*mut f32; 1] = [dest_data.as_mut_ptr()];
+
+        for num_channels in [65_536, 65_537] {
+            let config = WapStreamConfig {
+                sample_rate_hz: 16000,
+                num_channels,
+            };
+            let err_i16 = unsafe {
+                wap_process_stream_i16(
+                    apm,
+                    src.as_ptr(),
+                    160,
+                    config,
+                    valid,
+                    dest.as_mut_ptr(),
+                    160,
+                )
+            };
+            assert_eq!(err_i16, WapError::BadNumberChannels, "i16, {num_channels}");
+            let err_f32 = unsafe {
+                wap_process_stream_f32(apm, src_ptrs.as_ptr(), config, valid, dest_ptrs.as_ptr())
+            };
+            assert_eq!(err_f32, WapError::BadNumberChannels, "f32, {num_channels}");
+        }
+
+        unsafe { wap_destroy(apm) };
+    }
+
+    #[test]
     fn process_stream_i16_rejects_negative_lengths() {
         let apm = wap_create();
         assert!(!apm.is_null());

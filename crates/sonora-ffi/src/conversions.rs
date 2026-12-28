@@ -332,11 +332,7 @@ impl WapDownmixMethod {
 impl WapStreamConfig {
     pub(crate) fn to_rust(self) -> StreamConfig {
         let rate = u32::try_from(self.sample_rate_hz).unwrap_or(0);
-        let channels = if self.num_channels < 0 {
-            0
-        } else {
-            u16::try_from(self.num_channels).unwrap_or(u16::MAX)
-        };
+        let channels = u16::try_from(self.num_channels).unwrap_or(0);
         StreamConfig::new(rate, channels)
     }
 }
@@ -577,12 +573,13 @@ mod tests {
     }
 
     #[test]
-    fn stream_config_large_num_channels_does_not_truncate() {
-        let cfg = WapStreamConfig {
-            sample_rate_hz: 16000,
-            num_channels: i32::from(u16::MAX) + 2, // 65537 would truncate to 1 via `as u16`
-        };
-        let rust = cfg.to_rust();
-        assert_eq!(rust.num_channels(), u16::MAX);
+    fn stream_config_maps_out_of_range_num_channels_to_zero() {
+        for num_channels in [-1, 65_536, 65_537, i32::MAX] {
+            let cfg = WapStreamConfig {
+                sample_rate_hz: 16000,
+                num_channels,
+            };
+            assert_eq!(cfg.to_rust().num_channels(), 0, "{num_channels}");
+        }
     }
 }
