@@ -85,6 +85,16 @@ current desktop Chrome.
 3. Optionally pick the fixed-point fixes `38985cc980` and `7b923bff80` into
    `cpp/`. `05b796d225` patches a file that `cpp/` does not build.
 
+## Upstream bugs sonora shares
+
+Sonora keeps upstream's behaviour, bugs included. These bugs are reported
+upstream and stay open here until upstream fixes them. The fix is then picked
+like any other upstream change.
+
+| Upstream | Sonora | Bug | Status |
+|---|---|---|---|
+| [601005225](https://issues.webrtc.org/issues/601005225) | [#88](https://github.com/dignifiedquire/sonora/issues/88) | AEC3's delay estimate drifts to a false lag while a tone decays, so the next sound comes back as echo. The C++ reference in `cpp/` shows it in 44 % of the reporter's 480 test signals. | Open upstream, filed 2026-12-28. |
+
 ## Checked and not applicable
 
 - `c81db0cd43` (mono push resampler reinit). Sonora's `PushResampler` has a
@@ -178,3 +188,6 @@ Chromium's schedule maps milestones to WebRTC branches and dates:
 
 Chrome's default for the neural residual echo estimator is
 `kWebRtcAudioNeuralResidualEchoEstimation` in `media/base/media_switches.cc`.
+
+Check the status of each bug in "Upstream bugs sonora shares" at
+https://issues.webrtc.org, and pick the fixes that have landed.
