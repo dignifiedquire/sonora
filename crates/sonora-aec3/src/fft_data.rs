@@ -44,7 +44,10 @@ impl FftData {
     ///
     /// Delegates to `sonora_simd::power_spectrum` for SIMD acceleration.
     pub(crate) fn spectrum(&self, power_spectrum: &mut [f32; FFT_LENGTH_BY_2_PLUS_1]) {
-        sonora_simd::detect_backend().power_spectrum(&self.re, &self.im, power_spectrum);
+        // SAFETY: all three are FFT_LENGTH_BY_2_PLUS_1 arrays.
+        unsafe {
+            sonora_simd::detect_backend().power_spectrum(&self.re, &self.im, power_spectrum);
+        }
     }
 
     /// Unpacks from Ooura's interleaved format into separate re/im arrays.

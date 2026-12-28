@@ -315,6 +315,7 @@ impl SincResampler {
     /// *before* horizontal reduction, matching C++ `SincResampler::Convolve_*`
     /// rounding behavior exactly.
     #[inline]
+    #[allow(unsafe_code, reason = "SIMD convolution with lengths fixed by slicing")]
     fn convolve(
         &self,
         input_offset: usize,
@@ -326,8 +327,11 @@ impl SincResampler {
         let k1 = &self.kernel_storage[k1_offset..k1_offset + KERNEL_SIZE];
         let k2 = &self.kernel_storage[k2_offset..k2_offset + KERNEL_SIZE];
 
-        self.simd
-            .convolve_sinc(input, k1, k2, kernel_interpolation_factor)
+        // SAFETY: all three slices are KERNEL_SIZE long.
+        unsafe {
+            self.simd
+                .convolve_sinc(input, k1, k2, kernel_interpolation_factor)
+        }
     }
 }
 
