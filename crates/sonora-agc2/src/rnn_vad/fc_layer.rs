@@ -75,7 +75,11 @@ impl FullyConnectedLayer {
     }
 
     /// Computes the fully-connected layer output.
-    pub(crate) fn compute_output(&mut self, input: &[f32]) {
+    ///
+    /// # Safety
+    ///
+    /// `input` must hold [`input_size()`](Self::input_size) values.
+    pub(crate) unsafe fn compute_output(&mut self, input: &[f32]) {
         debug_assert_eq!(input.len(), self.input_size);
 
         let activation_fn: fn(f32) -> f32 = match self.activation {
@@ -88,9 +92,11 @@ impl FullyConnectedLayer {
             let w_end = w_start + self.input_size;
             self.output[o] = activation_fn(
                 self.bias[o]
-                    + self
-                        .vector_math
-                        .dot_product(input, &self.weights[w_start..w_end]),
+                    // SAFETY: `input` and each weight row hold input_size values.
+                    + unsafe {
+                        self.vector_math
+                            .dot_product(input, &self.weights[w_start..w_end])
+                    },
             );
         }
     }
@@ -150,7 +156,9 @@ mod tests {
             ActivationFunction::TansigApproximated,
             vector_math,
         );
-        fc.compute_output(&FC_INPUT);
+        unsafe {
+            fc.compute_output(&FC_INPUT);
+        }
         let output = fc.output();
         for (i, (&expected, &actual)) in FC_EXPECTED_OUTPUT.iter().zip(output.iter()).enumerate() {
             assert!(
@@ -171,7 +179,9 @@ mod tests {
             ActivationFunction::TansigApproximated,
             vector_math,
         );
-        fc.compute_output(&FC_INPUT);
+        unsafe {
+            fc.compute_output(&FC_INPUT);
+        }
         let output = fc.output();
         for (i, (&expected, &actual)) in FC_EXPECTED_OUTPUT.iter().zip(output.iter()).enumerate() {
             assert!(
