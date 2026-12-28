@@ -85,7 +85,11 @@ impl GatedRecurrentLayer {
     }
 
     /// Computes the recurrent layer output and updates the state.
-    pub(crate) fn compute_output(&mut self, input: &[f32]) {
+    ///
+    /// # Safety
+    ///
+    /// `input` must hold [`input_size()`](Self::input_size) values.
+    pub(crate) unsafe fn compute_output(&mut self, input: &[f32]) {
         debug_assert_eq!(input.len(), self.input_size);
 
         let stride_weights = self.input_size * self.output_size;
@@ -93,30 +97,43 @@ impl GatedRecurrentLayer {
 
         // Update gate: u = sigmoid(W_u * input + R_u * state + b_u)
         let mut update = [0.0_f32; GRU_LAYER_MAX_UNITS];
-        self.compute_update_reset_gate(
-            input,
-            0, // gate offset
-            stride_weights,
-            stride_recurrent,
-            &mut update,
-        );
+        // SAFETY: the caller passes input_size values.
+        unsafe {
+            self.compute_update_reset_gate(
+                input,
+                0, // gate offset
+                stride_weights,
+                stride_recurrent,
+                &mut update,
+            );
+        }
 
         // Reset gate: r = sigmoid(W_r * input + R_r * state + b_r)
         let mut reset = [0.0_f32; GRU_LAYER_MAX_UNITS];
-        self.compute_update_reset_gate(
-            input,
-            1, // gate offset
-            stride_weights,
-            stride_recurrent,
-            &mut reset,
-        );
+        // SAFETY: the caller passes input_size values.
+        unsafe {
+            self.compute_update_reset_gate(
+                input,
+                1, // gate offset
+                stride_weights,
+                stride_recurrent,
+                &mut reset,
+            );
+        }
 
         // State gate: s' = u * s + (1-u) * relu(W_o * input + R_o * (s*r) + b_o)
-        self.compute_state_gate(input, &update, &reset, stride_weights, stride_recurrent);
+        // SAFETY: the caller passes input_size values.
+        unsafe {
+            self.compute_state_gate(input, &update, &reset, stride_weights, stride_recurrent);
+        }
     }
 
     /// Computes update or reset gate: `g = sigmoid(W*input + R*state + b)`.
-    fn compute_update_reset_gate(
+    ///
+    /// # Safety
+    ///
+    /// `input` must hold `input_size` values.
+    unsafe fn compute_update_reset_gate(
         &self,
         input: &[f32],
         gate_index: usize,
@@ -131,21 +148,32 @@ impl GatedRecurrentLayer {
 
         for (o, gate_val) in gate.iter_mut().enumerate().take(self.output_size) {
             let mut x = self.bias[bias_offset + o];
-            x += self.vector_math.dot_product(
-                input,
-                &self.weights[w_offset + o * self.input_size..w_offset + (o + 1) * self.input_size],
-            );
-            x += self.vector_math.dot_product(
-                state,
-                &self.recurrent_weights
-                    [r_offset + o * self.output_size..r_offset + (o + 1) * self.output_size],
-            );
+            // SAFETY: `input` and each weight row hold input_size values.
+            x += unsafe {
+                self.vector_math.dot_product(
+                    input,
+                    &self.weights
+                        [w_offset + o * self.input_size..w_offset + (o + 1) * self.input_size],
+                )
+            };
+            // SAFETY: `state` and each recurrent row hold output_size values.
+            x += unsafe {
+                self.vector_math.dot_product(
+                    state,
+                    &self.recurrent_weights
+                        [r_offset + o * self.output_size..r_offset + (o + 1) * self.output_size],
+                )
+            };
             *gate_val = sigmoid_approximated(x);
         }
     }
 
     /// Computes state gate: `s' = u * s + (1-u) * relu(W*input + R*(s*r) + b)`.
-    fn compute_state_gate(
+    ///
+    /// # Safety
+    ///
+    /// `input` must hold `input_size` values.
+    unsafe fn compute_state_gate(
         &mut self,
         input: &[f32],
         update: &[f32; GRU_LAYER_MAX_UNITS],
@@ -165,15 +193,22 @@ impl GatedRecurrentLayer {
 
         for (o, &u) in update.iter().enumerate().take(self.output_size) {
             let mut x = self.bias[bias_offset + o];
-            x += self.vector_math.dot_product(
-                input,
-                &self.weights[w_offset + o * self.input_size..w_offset + (o + 1) * self.input_size],
-            );
-            x += self.vector_math.dot_product(
-                &reset_x_state[..self.output_size],
-                &self.recurrent_weights
-                    [r_offset + o * self.output_size..r_offset + (o + 1) * self.output_size],
-            );
+            // SAFETY: `input` and each weight row hold input_size values.
+            x += unsafe {
+                self.vector_math.dot_product(
+                    input,
+                    &self.weights
+                        [w_offset + o * self.input_size..w_offset + (o + 1) * self.input_size],
+                )
+            };
+            // SAFETY: both slices hold output_size values.
+            x += unsafe {
+                self.vector_math.dot_product(
+                    &reset_x_state[..self.output_size],
+                    &self.recurrent_weights
+                        [r_offset + o * self.output_size..r_offset + (o + 1) * self.output_size],
+                )
+            };
             // ReLU activation + state update
             self.state[o] = u * self.state[o] + (1.0 - u) * x.max(0.0);
         }
@@ -276,7 +311,9 @@ mod tests {
         for i in 0..input_sequence_length {
             let input_start = i * gru.input_size();
             let input_end = input_start + gru.input_size();
-            gru.compute_output(&GRU_INPUT_SEQUENCE[input_start..input_end]);
+            unsafe {
+                gru.compute_output(&GRU_INPUT_SEQUENCE[input_start..input_end]);
+            }
 
             let output_start = i * gru.size();
             let expected = &GRU_EXPECTED_OUTPUT_SEQUENCE[output_start..output_start + gru.size()];
