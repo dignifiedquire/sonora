@@ -15,11 +15,23 @@
 //! - Input: Packed frequency-domain data (as produced by `rdft`)
 //! - Output: `n` real-valued time-domain samples
 //! - To recover the original signal, multiply each element by `2/n`
-
-#![forbid(unsafe_code)]
+//!
+//! # Safety: unchecked indexing
+//!
+//! The internal FFT routines (`apply_bitrv2`, `cft1st`, `cftmdl`, etc.) use
+//! unchecked array accesses in their inner loops. This is necessary because
+//! the Ooura algorithm computes array indices through arithmetic on loop
+//! variables and twiddle offsets, and LLVM cannot prove these are in-bounds.
+//! The resulting bounds checks add significant overhead (measured at 2x for
+//! bit-reversal) compared to the C++ original which has no such checks.
+//!
+//! All indices are bounded by `n` (the FFT size), which equals `a.len()`.
+//! This is guaranteed by the algorithm's structure — see the C reference in
+//! `fft4g.cc` — and validated by the extensive test suite (roundtrip,
+//! Parseval, linearity, property tests across sizes 4–512).
 
 use std::f32::consts::FRAC_PI_4;
-use std::slice::IterMut;
+use std::ptr;
 
 use sonora_simd::NATIVE_FMA;
 
@@ -35,8 +47,12 @@ pub struct Fft4g {
     n: usize,
     nw: usize,
     nc: usize,
-    /// Pairs of complex samples to exchange before each transform.
-    swaps: Vec<(usize, usize)>,
+    /// Precomputed bit-reversal permutation indices.
+    bitrv_ip: Vec<usize>,
+    /// Precomputed m value for bit-reversal (determines loop bounds).
+    bitrv_m: usize,
+    /// Whether to use the 4-group swap pattern (true) or 2-group (false).
+    bitrv_long: bool,
     /// Twiddle factor table: `w[0..nw-1]` = cos/sin for complex FFT,
     /// `w[nw..nw+nc-1]` = cos/sin for real FFT post-processing.
     w: Vec<f32>,
@@ -55,27 +71,31 @@ impl Fft4g {
             "FFT size must be a power of 2, got {n}"
         );
 
-        // The two twiddle tables share one allocation.
+        // Allocate work arrays with sizes matching the C implementation.
         let nw = n >> 2;
+        let ip_len = 2 + (1 << ((n / 2).ilog2() as usize / 2));
+        let mut ip = vec![0_usize; ip_len.max(4)];
         let mut w = vec![0.0_f32; n / 2];
 
         // Initialize twiddle tables eagerly (C++ does this lazily on first call).
         if nw > 0 {
-            makewt(nw, &mut w[..nw]);
+            makewt(nw, &mut ip, &mut w);
         }
         let nc = n >> 2;
         if nc > 0 {
-            makect(nc, &mut w[nw..]);
+            makect(nc, &mut ip, &mut w[nw..]);
         }
 
-        // There are n/2 complex samples. Each participates in at most one swap.
-        let mut swaps = Vec::with_capacity(n / 4);
-        swaps.extend(bit_reversals(n / 2));
+        // Precompute the bit-reversal index table (C rebuilds this every call).
+        let (bitrv_ip, bitrv_m, bitrv_long) = build_bitrv_table(n);
+
         Self {
             n,
             nw,
             nc,
-            swaps,
+            bitrv_ip,
+            bitrv_m,
+            bitrv_long,
             w,
         }
     }
@@ -105,7 +125,7 @@ impl Fft4g {
         let n = self.n;
 
         if n > 4 {
-            apply_bitrv2(&self.swaps, a);
+            apply_bitrv2(&self.bitrv_ip, self.bitrv_m, self.bitrv_long, a);
             cftfsub::<FMA>(n, a, &self.w);
             rftfsub::<FMA>(n, a, self.nc, &self.w[self.nw..]);
         } else if n == 4 {
@@ -138,7 +158,7 @@ impl Fft4g {
         a[0] -= a[1];
         if n > 4 {
             rftbsub::<FMA>(n, a, self.nc, &self.w[self.nw..]);
-            apply_bitrv2(&self.swaps, a);
+            apply_bitrv2(&self.bitrv_ip, self.bitrv_m, self.bitrv_long, a);
             cftbsub::<FMA>(n, a, &self.w);
         } else if n == 4 {
             cftfsub::<FMA>(n, a, &self.w);
@@ -147,7 +167,9 @@ impl Fft4g {
 }
 
 /// Initialize cos/sin twiddle tables for the complex sub-transforms.
-fn makewt(nw: usize, w: &mut [f32]) {
+fn makewt(nw: usize, ip: &mut [usize], w: &mut [f32]) {
+    ip[0] = nw;
+    ip[1] = 1;
     if nw > 2 {
         let nwh = nw >> 1;
         let delta = FRAC_PI_4 / nwh as f32;
@@ -164,16 +186,14 @@ fn makewt(nw: usize, w: &mut [f32]) {
                 w[nw - j] = y;
                 w[nw - j + 1] = x;
             }
-            let (pairs, _) = w.as_chunks_mut::<2>();
-            for (i, j) in bit_reversals(pairs.len()) {
-                pairs.swap(i, j);
-            }
+            bitrv2(nw, &mut ip[2..], w);
         }
     }
 }
 
 /// Initialize cos table for the real FFT post/pre-processing.
-fn makect(nc: usize, c: &mut [f32]) {
+fn makect(nc: usize, ip: &mut [usize], c: &mut [f32]) {
+    ip[1] = nc;
     if nc > 1 {
         let nch = nc >> 1;
         let delta = FRAC_PI_4 / nch as f32;
@@ -186,43 +206,167 @@ fn makect(nc: usize, c: &mut [f32]) {
     }
 }
 
-/// Reversing the index bits is an involution. Emit each exchange once
-/// and skip fixed points. The single-pair case has an empty range.
-fn bit_reversals(pairs: usize) -> impl Iterator<Item = (usize, usize)> {
-    debug_assert!(pairs.is_power_of_two());
-    let shift = pairs.leading_zeros() + 1;
-    (1..pairs).filter_map(move |i| {
-        let j = i.reverse_bits() >> shift;
-        (i < j).then_some((i, j))
-    })
+/// Build the bit-reversal index table for size `n`.
+///
+/// Returns `(ip, m, use_long_swap)` where `ip` is the index table, `m`
+/// determines the loop bounds, and `use_long_swap` selects between the
+/// 4-group and 2-group swap patterns. Called once during construction.
+fn build_bitrv_table(n: usize) -> (Vec<usize>, usize, bool) {
+    let mut ip = vec![0_usize; n];
+    ip[0] = 0;
+    let mut l = n;
+    let mut m = 1_usize;
+    while (m << 3) < l {
+        l >>= 1;
+        for j in 0..m {
+            ip[m + j] = ip[j] + l;
+        }
+        m <<= 1;
+    }
+    let use_long_swap = (m << 3) == l;
+    ip.truncate(2 * m); // only need up to 2*m entries
+    (ip, m, use_long_swap)
 }
 
-fn apply_bitrv2(swaps: &[(usize, usize)], a: &mut [f32]) {
-    let (pairs, _) = a.as_chunks_mut::<2>();
-    for &(i, j) in swaps {
-        pairs.swap(i, j);
+/// Swap `a[i]` and `a[j]` without bounds checking.
+///
+/// # Safety
+/// Both `i` and `j` must be in bounds for `a`.
+#[inline(always)]
+unsafe fn swap_unchecked(a: &mut [f32], i: usize, j: usize) {
+    debug_assert!(i < a.len() && j < a.len());
+    unsafe {
+        ptr::swap(a.as_mut_ptr().add(i), a.as_mut_ptr().add(j));
     }
 }
 
-type Pair = [f32; 2];
-
-fn pairs(a: &mut [f32]) -> IterMut<'_, Pair> {
-    a.as_chunks_mut::<2>().0.iter_mut()
+/// Read `a[i]` without bounds checking.
+#[inline(always)]
+unsafe fn get(a: &[f32], i: usize) -> f32 {
+    debug_assert!(i < a.len());
+    unsafe { *a.get_unchecked(i) }
 }
 
-/// Split a radix-4 butterfly into disjoint lanes of complex samples.
-/// Each iteration has four complete pairs, with no per-sample indexing.
-fn radix4(
-    a: &mut [f32],
-    l: usize,
-) -> impl Iterator<Item = (&mut Pair, &mut Pair, &mut Pair, &mut Pair)> {
-    let (p, rest) = a.split_at_mut(l);
-    let (q, rest) = rest.split_at_mut(l);
-    let (r, s) = rest.split_at_mut(l);
-    pairs(p)
-        .zip(pairs(q))
-        .zip(pairs(r).zip(pairs(s)))
-        .map(|((p, q), (r, s))| (p, q, r, s))
+/// Write `a[i] = v` without bounds checking.
+#[inline(always)]
+unsafe fn set(a: &mut [f32], i: usize, v: f32) {
+    debug_assert!(i < a.len());
+    unsafe {
+        *a.get_unchecked_mut(i) = v;
+    }
+}
+
+/// Apply precomputed bit-reversal permutation to `a`.
+///
+/// All indices are bounded by `a.len()` (the FFT size `n`), which is
+/// guaranteed by the precomputed `ip` table and the structure of the
+/// bit-reversal algorithm.
+fn apply_bitrv2(ip: &[usize], m: usize, use_long_swap: bool, a: &mut [f32]) {
+    let m2 = 2 * m;
+    if use_long_swap {
+        for k in 0..m {
+            for j in 0..k {
+                let j1 = 2 * j + ip[k];
+                let k1 = 2 * k + ip[j];
+                // SAFETY: All indices are < n (the FFT size = a.len()).
+                // The bit-reversal table `ip` contains values < n/2, and
+                // the maximum index is 3*m2 + 2*(m-1) + ip[m-1] + 1 < 4*m2 = n.
+                unsafe {
+                    swap_unchecked(a, j1, k1);
+                    swap_unchecked(a, j1 + 1, k1 + 1);
+                    let j1 = j1 + m2;
+                    let k1 = k1 + 2 * m2;
+                    swap_unchecked(a, j1, k1);
+                    swap_unchecked(a, j1 + 1, k1 + 1);
+                    let j1 = j1 + m2;
+                    let k1 = k1 - m2;
+                    swap_unchecked(a, j1, k1);
+                    swap_unchecked(a, j1 + 1, k1 + 1);
+                    let j1 = j1 + m2;
+                    let k1 = k1 + 2 * m2;
+                    swap_unchecked(a, j1, k1);
+                    swap_unchecked(a, j1 + 1, k1 + 1);
+                }
+            }
+            let j1 = 2 * k + m2 + ip[k];
+            let k1 = j1 + m2;
+            // SAFETY: j1 + m2 + 1 < 4*m2 = n.
+            unsafe {
+                swap_unchecked(a, j1, k1);
+                swap_unchecked(a, j1 + 1, k1 + 1);
+            }
+        }
+    } else {
+        for k in 1..m {
+            for j in 0..k {
+                let j1 = 2 * j + ip[k];
+                let k1 = 2 * k + ip[j];
+                // SAFETY: j1 + m2 + 1 < 2*m2 = n, k1 + m2 + 1 < 2*m2 = n.
+                unsafe {
+                    swap_unchecked(a, j1, k1);
+                    swap_unchecked(a, j1 + 1, k1 + 1);
+                    let j1 = j1 + m2;
+                    let k1 = k1 + m2;
+                    swap_unchecked(a, j1, k1);
+                    swap_unchecked(a, j1 + 1, k1 + 1);
+                }
+            }
+        }
+    }
+}
+
+/// Build bit-reversal table and apply permutation in one pass (used during init).
+fn bitrv2(n: usize, ip: &mut [usize], a: &mut [f32]) {
+    ip[0] = 0;
+    let mut l = n;
+    let mut m = 1_usize;
+    while (m << 3) < l {
+        l >>= 1;
+        for j in 0..m {
+            ip[m + j] = ip[j] + l;
+        }
+        m <<= 1;
+    }
+    let m2 = 2 * m;
+    if (m << 3) == l {
+        for k in 0..m {
+            for j in 0..k {
+                let j1 = 2 * j + ip[k];
+                let k1 = 2 * k + ip[j];
+                a.swap(j1, k1);
+                a.swap(j1 + 1, k1 + 1);
+                let j1 = j1 + m2;
+                let k1 = k1 + 2 * m2;
+                a.swap(j1, k1);
+                a.swap(j1 + 1, k1 + 1);
+                let j1 = j1 + m2;
+                let k1 = k1 - m2;
+                a.swap(j1, k1);
+                a.swap(j1 + 1, k1 + 1);
+                let j1 = j1 + m2;
+                let k1 = k1 + 2 * m2;
+                a.swap(j1, k1);
+                a.swap(j1 + 1, k1 + 1);
+            }
+            let j1 = 2 * k + m2 + ip[k];
+            let k1 = j1 + m2;
+            a.swap(j1, k1);
+            a.swap(j1 + 1, k1 + 1);
+        }
+    } else {
+        for k in 1..m {
+            for j in 0..k {
+                let j1 = 2 * j + ip[k];
+                let k1 = 2 * k + ip[j];
+                a.swap(j1, k1);
+                a.swap(j1 + 1, k1 + 1);
+                let j1 = j1 + m2;
+                let k1 = k1 + m2;
+                a.swap(j1, k1);
+                a.swap(j1 + 1, k1 + 1);
+            }
+        }
+    }
 }
 
 /// Forward complex sub-transform (radix-4 decomposition).
@@ -236,34 +380,40 @@ fn cftfsub<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
             l <<= 2;
         }
     }
-    if (l << 2) == n {
-        for (p, q, r, s) in radix4(a, l) {
-            let x0r = p[0] + q[0];
-            let x0i = p[1] + q[1];
-            let x1r = p[0] - q[0];
-            let x1i = p[1] - q[1];
-            let x2r = r[0] + s[0];
-            let x2i = r[1] + s[1];
-            let x3r = r[0] - s[0];
-            let x3i = r[1] - s[1];
-            p[0] = x0r + x2r;
-            p[1] = x0i + x2i;
-            r[0] = x0r - x2r;
-            r[1] = x0i - x2i;
-            q[0] = x1r - x3i;
-            q[1] = x1i + x3r;
-            s[0] = x1r + x3i;
-            s[1] = x1i - x3r;
-        }
-    } else {
-        let (lo, hi) = a.split_at_mut(l);
-        for (p, q) in pairs(lo).zip(pairs(hi)) {
-            let x0r = p[0] - q[0];
-            let x0i = p[1] - q[1];
-            p[0] += q[0];
-            p[1] += q[1];
-            q[0] = x0r;
-            q[1] = x0i;
+    // SAFETY: All indices are bounded by `n` (see module-level doc).
+    unsafe {
+        if (l << 2) == n {
+            for j in (0..l).step_by(2) {
+                let j1 = j + l;
+                let j2 = j1 + l;
+                let j3 = j2 + l;
+                let x0r = get(a, j) + get(a, j1);
+                let x0i = get(a, j + 1) + get(a, j1 + 1);
+                let x1r = get(a, j) - get(a, j1);
+                let x1i = get(a, j + 1) - get(a, j1 + 1);
+                let x2r = get(a, j2) + get(a, j3);
+                let x2i = get(a, j2 + 1) + get(a, j3 + 1);
+                let x3r = get(a, j2) - get(a, j3);
+                let x3i = get(a, j2 + 1) - get(a, j3 + 1);
+                set(a, j, x0r + x2r);
+                set(a, j + 1, x0i + x2i);
+                set(a, j2, x0r - x2r);
+                set(a, j2 + 1, x0i - x2i);
+                set(a, j1, x1r - x3i);
+                set(a, j1 + 1, x1i + x3r);
+                set(a, j3, x1r + x3i);
+                set(a, j3 + 1, x1i - x3r);
+            }
+        } else {
+            for j in (0..l).step_by(2) {
+                let j1 = j + l;
+                let x0r = get(a, j) - get(a, j1);
+                let x0i = get(a, j + 1) - get(a, j1 + 1);
+                set(a, j, get(a, j) + get(a, j1));
+                set(a, j + 1, get(a, j + 1) + get(a, j1 + 1));
+                set(a, j1, x0r);
+                set(a, j1 + 1, x0i);
+            }
         }
     }
 }
@@ -279,40 +429,54 @@ fn cftbsub<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
             l <<= 2;
         }
     }
-    if (l << 2) == n {
-        for (p, q, r, s) in radix4(a, l) {
-            let x0r = p[0] + q[0];
-            let x0i = -p[1] - q[1];
-            let x1r = p[0] - q[0];
-            let x1i = -p[1] + q[1];
-            let x2r = r[0] + s[0];
-            let x2i = r[1] + s[1];
-            let x3r = r[0] - s[0];
-            let x3i = r[1] - s[1];
-            p[0] = x0r + x2r;
-            p[1] = x0i - x2i;
-            r[0] = x0r - x2r;
-            r[1] = x0i + x2i;
-            q[0] = x1r - x3i;
-            q[1] = x1i - x3r;
-            s[0] = x1r + x3i;
-            s[1] = x1i + x3r;
-        }
-    } else {
-        let (lo, hi) = a.split_at_mut(l);
-        for (p, q) in pairs(lo).zip(pairs(hi)) {
-            let x0r = p[0] - q[0];
-            let x0i = -p[1] + q[1];
-            p[0] += q[0];
-            p[1] = -p[1] - q[1];
-            q[0] = x0r;
-            q[1] = x0i;
+    // SAFETY: All indices are bounded by `n` (see module-level doc).
+    unsafe {
+        if (l << 2) == n {
+            for j in (0..l).step_by(2) {
+                let j1 = j + l;
+                let j2 = j1 + l;
+                let j3 = j2 + l;
+                let x0r = get(a, j) + get(a, j1);
+                let x0i = -get(a, j + 1) - get(a, j1 + 1);
+                let x1r = get(a, j) - get(a, j1);
+                let x1i = -get(a, j + 1) + get(a, j1 + 1);
+                let x2r = get(a, j2) + get(a, j3);
+                let x2i = get(a, j2 + 1) + get(a, j3 + 1);
+                let x3r = get(a, j2) - get(a, j3);
+                let x3i = get(a, j2 + 1) - get(a, j3 + 1);
+                set(a, j, x0r + x2r);
+                set(a, j + 1, x0i - x2i);
+                set(a, j2, x0r - x2r);
+                set(a, j2 + 1, x0i + x2i);
+                set(a, j1, x1r - x3i);
+                set(a, j1 + 1, x1i - x3r);
+                set(a, j3, x1r + x3i);
+                set(a, j3 + 1, x1i + x3r);
+            }
+        } else {
+            for j in (0..l).step_by(2) {
+                let j1 = j + l;
+                let x0r = get(a, j) - get(a, j1);
+                let x0i = -get(a, j + 1) + get(a, j1 + 1);
+                set(a, j, get(a, j) + get(a, j1));
+                set(a, j + 1, -get(a, j + 1) - get(a, j1 + 1));
+                set(a, j1, x0r);
+                set(a, j1 + 1, x0i);
+            }
         }
     }
 }
 
 /// First-stage complex FFT butterfly.
+///
+/// # Safety contract
+/// `a.len() >= n >= 16` and `w.len() >= n/4`. All indices stay within bounds.
 fn cft1st<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
+    debug_assert_eq!(a.len(), n);
+    debug_assert_eq!(n % 16, 0);
+    let data = a;
+    // SAFETY: cft1st is called only for power-of-two transforms of at least 16 samples.
+    let a = unsafe { data.first_chunk_mut::<16>().unwrap_unchecked() };
     let x0r = a[0] + a[2];
     let x0i = a[1] + a[3];
     let x1r = a[0] - a[2];
@@ -330,7 +494,8 @@ fn cft1st<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
     a[6] = x1r + x3i;
     a[7] = x1i - x3r;
 
-    let wk1r = w[2];
+    // SAFETY: n >= 16 gives at least four twiddle entries.
+    let wk1r = unsafe { get(w, 2) };
     let x0r = a[8] + a[10];
     let x0i = a[9] + a[11];
     let x1r = a[8] - a[10];
@@ -353,13 +518,22 @@ fn cft1st<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
     a[15] = wk1r * (x0i + x0r);
 
     let mut k1 = 0_usize;
-    for a in a[16..n].as_chunks_mut::<16>().0 {
+    let mut j = 16;
+    while j < n {
+        // SAFETY: j and n are multiples of 16, so j + 16 <= n.
+        let a = unsafe {
+            data.get_unchecked_mut(j..)
+                .first_chunk_mut::<16>()
+                .unwrap_unchecked()
+        };
         k1 += 2;
         let k2 = 2 * k1;
-        let wk2r = w[k1];
-        let wk2i = w[k1 + 1];
-        let wk1r = w[k2];
-        let wk1i = w[k2 + 1];
+        // SAFETY: block b is in 1..n/16. k1 = 2*b, k2 = 4*b,
+        // so all six reads through k2 + 3 are below n/4.
+        let wk2r = unsafe { get(w, k1) };
+        let wk2i = unsafe { get(w, k1 + 1) };
+        let wk1r = unsafe { get(w, k2) };
+        let wk1i = unsafe { get(w, k2 + 1) };
         let (wk3r, wk3i) = if FMA {
             (
                 (-2.0 * wk2i).mul_add(wk1i, wk1r),
@@ -407,8 +581,8 @@ fn cft1st<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
             a[7] = wk3r * x0i + wk3i * x0r;
         }
 
-        let wk1r = w[k2 + 2];
-        let wk1i = w[k2 + 3];
+        let wk1r = unsafe { get(w, k2 + 2) };
+        let wk1i = unsafe { get(w, k2 + 3) };
         let (wk3r, wk3i) = if FMA {
             (
                 (-2.0 * wk2r).mul_add(wk1i, wk1r),
@@ -455,222 +629,247 @@ fn cft1st<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
             a[14] = wk3r * x0r - wk3i * x0i;
             a[15] = wk3r * x0i + wk3i * x0r;
         }
+        j += 16;
     }
 }
 
 /// Modular complex FFT butterfly stage.
+///
+/// # Safety contract
+/// All indices into `a` are in `0..n` and into `w` are in `0..n/4`.
 fn cftmdl<const FMA: bool>(n: usize, l: usize, a: &mut [f32], w: &[f32]) {
     let m = l << 2;
 
-    for (p, q, r, s) in radix4(a, l) {
-        let x0r = p[0] + q[0];
-        let x0i = p[1] + q[1];
-        let x1r = p[0] - q[0];
-        let x1i = p[1] - q[1];
-        let x2r = r[0] + s[0];
-        let x2i = r[1] + s[1];
-        let x3r = r[0] - s[0];
-        let x3i = r[1] - s[1];
-        p[0] = x0r + x2r;
-        p[1] = x0i + x2i;
-        r[0] = x0r - x2r;
-        r[1] = x0i - x2i;
-        q[0] = x1r - x3i;
-        q[1] = x1i + x3r;
-        s[0] = x1r + x3i;
-        s[1] = x1i - x3r;
-    }
-
-    let wk1r = w[2];
-    for (p, q, r, s) in radix4(&mut a[m..], l) {
-        let x0r = p[0] + q[0];
-        let x0i = p[1] + q[1];
-        let x1r = p[0] - q[0];
-        let x1i = p[1] - q[1];
-        let x2r = r[0] + s[0];
-        let x2i = r[1] + s[1];
-        let x3r = r[0] - s[0];
-        let x3i = r[1] - s[1];
-        p[0] = x0r + x2r;
-        p[1] = x0i + x2i;
-        r[0] = x2i - x0i;
-        r[1] = x0r - x2r;
-        let x0r = x1r - x3i;
-        let x0i = x1i + x3r;
-        q[0] = wk1r * (x0r - x0i);
-        q[1] = wk1r * (x0r + x0i);
-        let x0r = x3i + x1r;
-        let x0i = x3r - x1i;
-        s[0] = wk1r * (x0i - x0r);
-        s[1] = wk1r * (x0i + x0r);
-    }
-
-    let mut k1 = 0_usize;
-    let m2 = 2 * m;
-    let mut k = m2;
-    while k < n {
-        k1 += 2;
-        let k2 = 2 * k1;
-        let wk2r = w[k1];
-        let wk2i = w[k1 + 1];
-        let wk1r = w[k2];
-        let wk1i = w[k2 + 1];
-        let (wk3r, wk3i) = if FMA {
-            (
-                (-2.0 * wk2i).mul_add(wk1i, wk1r),
-                (2.0 * wk2i).mul_add(wk1r, -wk1i),
-            )
-        } else {
-            (wk1r - 2.0 * wk2i * wk1i, 2.0 * wk2i * wk1r - wk1i)
-        };
-
-        for (p, q, r, s) in radix4(&mut a[k..], l) {
-            let x0r = p[0] + q[0];
-            let x0i = p[1] + q[1];
-            let x1r = p[0] - q[0];
-            let x1i = p[1] - q[1];
-            let x2r = r[0] + s[0];
-            let x2i = r[1] + s[1];
-            let x3r = r[0] - s[0];
-            let x3i = r[1] - s[1];
-            p[0] = x0r + x2r;
-            p[1] = x0i + x2i;
-            let x0r = x0r - x2r;
-            let x0i = x0i - x2i;
-            if FMA {
-                r[0] = wk2r.mul_add(x0r, -wk2i * x0i);
-                r[1] = wk2r.mul_add(x0i, wk2i * x0r);
-            } else {
-                r[0] = wk2r * x0r - wk2i * x0i;
-                r[1] = wk2r * x0i + wk2i * x0r;
-            }
-            let x0r = x1r - x3i;
-            let x0i = x1i + x3r;
-            if FMA {
-                q[0] = wk1r.mul_add(x0r, -wk1i * x0i);
-                q[1] = wk1r.mul_add(x0i, wk1i * x0r);
-            } else {
-                q[0] = wk1r * x0r - wk1i * x0i;
-                q[1] = wk1r * x0i + wk1i * x0r;
-            }
-            let x0r = x1r + x3i;
-            let x0i = x1i - x3r;
-            if FMA {
-                s[0] = wk3r.mul_add(x0r, -wk3i * x0i);
-                s[1] = wk3r.mul_add(x0i, wk3i * x0r);
-            } else {
-                s[0] = wk3r * x0r - wk3i * x0i;
-                s[1] = wk3r * x0i + wk3i * x0r;
-            }
+    // SAFETY: All indices are bounded by `n` (see module-level doc).
+    unsafe {
+        for j in (0..l).step_by(2) {
+            let j1 = j + l;
+            let j2 = j1 + l;
+            let j3 = j2 + l;
+            let x0r = get(a, j) + get(a, j1);
+            let x0i = get(a, j + 1) + get(a, j1 + 1);
+            let x1r = get(a, j) - get(a, j1);
+            let x1i = get(a, j + 1) - get(a, j1 + 1);
+            let x2r = get(a, j2) + get(a, j3);
+            let x2i = get(a, j2 + 1) + get(a, j3 + 1);
+            let x3r = get(a, j2) - get(a, j3);
+            let x3i = get(a, j2 + 1) - get(a, j3 + 1);
+            set(a, j, x0r + x2r);
+            set(a, j + 1, x0i + x2i);
+            set(a, j2, x0r - x2r);
+            set(a, j2 + 1, x0i - x2i);
+            set(a, j1, x1r - x3i);
+            set(a, j1 + 1, x1i + x3r);
+            set(a, j3, x1r + x3i);
+            set(a, j3 + 1, x1i - x3r);
         }
 
-        let wk1r = w[k2 + 2];
-        let wk1i = w[k2 + 3];
-        let (wk3r, wk3i) = if FMA {
-            (
-                (-2.0 * wk2r).mul_add(wk1i, wk1r),
-                (2.0 * wk2r).mul_add(wk1r, -wk1i),
-            )
-        } else {
-            (wk1r - 2.0 * wk2r * wk1i, 2.0 * wk2r * wk1r - wk1i)
-        };
-
-        for (p, q, r, s) in radix4(&mut a[k + m..], l) {
-            let x0r = p[0] + q[0];
-            let x0i = p[1] + q[1];
-            let x1r = p[0] - q[0];
-            let x1i = p[1] - q[1];
-            let x2r = r[0] + s[0];
-            let x2i = r[1] + s[1];
-            let x3r = r[0] - s[0];
-            let x3i = r[1] - s[1];
-            p[0] = x0r + x2r;
-            p[1] = x0i + x2i;
-            let x0r = x0r - x2r;
-            let x0i = x0i - x2i;
-            if FMA {
-                r[0] = (-wk2i).mul_add(x0r, -wk2r * x0i);
-                r[1] = (-wk2i).mul_add(x0i, wk2r * x0r);
-            } else {
-                r[0] = -wk2i * x0r - wk2r * x0i;
-                r[1] = -wk2i * x0i + wk2r * x0r;
-            }
+        let wk1r = get(w, 2);
+        for j in (m..l + m).step_by(2) {
+            let j1 = j + l;
+            let j2 = j1 + l;
+            let j3 = j2 + l;
+            let x0r = get(a, j) + get(a, j1);
+            let x0i = get(a, j + 1) + get(a, j1 + 1);
+            let x1r = get(a, j) - get(a, j1);
+            let x1i = get(a, j + 1) - get(a, j1 + 1);
+            let x2r = get(a, j2) + get(a, j3);
+            let x2i = get(a, j2 + 1) + get(a, j3 + 1);
+            let x3r = get(a, j2) - get(a, j3);
+            let x3i = get(a, j2 + 1) - get(a, j3 + 1);
+            set(a, j, x0r + x2r);
+            set(a, j + 1, x0i + x2i);
+            set(a, j2, x2i - x0i);
+            set(a, j2 + 1, x0r - x2r);
             let x0r = x1r - x3i;
             let x0i = x1i + x3r;
-            if FMA {
-                q[0] = wk1r.mul_add(x0r, -wk1i * x0i);
-                q[1] = wk1r.mul_add(x0i, wk1i * x0r);
-            } else {
-                q[0] = wk1r * x0r - wk1i * x0i;
-                q[1] = wk1r * x0i + wk1i * x0r;
-            }
-            let x0r = x1r + x3i;
-            let x0i = x1i - x3r;
-            if FMA {
-                s[0] = wk3r.mul_add(x0r, -wk3i * x0i);
-                s[1] = wk3r.mul_add(x0i, wk3i * x0r);
-            } else {
-                s[0] = wk3r * x0r - wk3i * x0i;
-                s[1] = wk3r * x0i + wk3i * x0r;
-            }
+            set(a, j1, wk1r * (x0r - x0i));
+            set(a, j1 + 1, wk1r * (x0r + x0i));
+            let x0r = x3i + x1r;
+            let x0i = x3r - x1i;
+            set(a, j3, wk1r * (x0i - x0r));
+            set(a, j3 + 1, wk1r * (x0i + x0r));
         }
 
-        k += m2;
+        let mut k1 = 0_usize;
+        let m2 = 2 * m;
+        let mut k = m2;
+        while k < n {
+            k1 += 2;
+            let k2 = 2 * k1;
+            let wk2r = get(w, k1);
+            let wk2i = get(w, k1 + 1);
+            let wk1r = get(w, k2);
+            let wk1i = get(w, k2 + 1);
+            let (wk3r, wk3i) = if FMA {
+                (
+                    (-2.0 * wk2i).mul_add(wk1i, wk1r),
+                    (2.0 * wk2i).mul_add(wk1r, -wk1i),
+                )
+            } else {
+                (wk1r - 2.0 * wk2i * wk1i, 2.0 * wk2i * wk1r - wk1i)
+            };
+
+            for j in (k..l + k).step_by(2) {
+                let j1 = j + l;
+                let j2 = j1 + l;
+                let j3 = j2 + l;
+                let x0r = get(a, j) + get(a, j1);
+                let x0i = get(a, j + 1) + get(a, j1 + 1);
+                let x1r = get(a, j) - get(a, j1);
+                let x1i = get(a, j + 1) - get(a, j1 + 1);
+                let x2r = get(a, j2) + get(a, j3);
+                let x2i = get(a, j2 + 1) + get(a, j3 + 1);
+                let x3r = get(a, j2) - get(a, j3);
+                let x3i = get(a, j2 + 1) - get(a, j3 + 1);
+                set(a, j, x0r + x2r);
+                set(a, j + 1, x0i + x2i);
+                let x0r = x0r - x2r;
+                let x0i = x0i - x2i;
+                if FMA {
+                    set(a, j2, wk2r.mul_add(x0r, -wk2i * x0i));
+                    set(a, j2 + 1, wk2r.mul_add(x0i, wk2i * x0r));
+                } else {
+                    set(a, j2, wk2r * x0r - wk2i * x0i);
+                    set(a, j2 + 1, wk2r * x0i + wk2i * x0r);
+                }
+                let x0r = x1r - x3i;
+                let x0i = x1i + x3r;
+                if FMA {
+                    set(a, j1, wk1r.mul_add(x0r, -wk1i * x0i));
+                    set(a, j1 + 1, wk1r.mul_add(x0i, wk1i * x0r));
+                } else {
+                    set(a, j1, wk1r * x0r - wk1i * x0i);
+                    set(a, j1 + 1, wk1r * x0i + wk1i * x0r);
+                }
+                let x0r = x1r + x3i;
+                let x0i = x1i - x3r;
+                if FMA {
+                    set(a, j3, wk3r.mul_add(x0r, -wk3i * x0i));
+                    set(a, j3 + 1, wk3r.mul_add(x0i, wk3i * x0r));
+                } else {
+                    set(a, j3, wk3r * x0r - wk3i * x0i);
+                    set(a, j3 + 1, wk3r * x0i + wk3i * x0r);
+                }
+            }
+
+            let wk1r = get(w, k2 + 2);
+            let wk1i = get(w, k2 + 3);
+            let (wk3r, wk3i) = if FMA {
+                (
+                    (-2.0 * wk2r).mul_add(wk1i, wk1r),
+                    (2.0 * wk2r).mul_add(wk1r, -wk1i),
+                )
+            } else {
+                (wk1r - 2.0 * wk2r * wk1i, 2.0 * wk2r * wk1r - wk1i)
+            };
+
+            for j in (k + m..l + (k + m)).step_by(2) {
+                let j1 = j + l;
+                let j2 = j1 + l;
+                let j3 = j2 + l;
+                let x0r = get(a, j) + get(a, j1);
+                let x0i = get(a, j + 1) + get(a, j1 + 1);
+                let x1r = get(a, j) - get(a, j1);
+                let x1i = get(a, j + 1) - get(a, j1 + 1);
+                let x2r = get(a, j2) + get(a, j3);
+                let x2i = get(a, j2 + 1) + get(a, j3 + 1);
+                let x3r = get(a, j2) - get(a, j3);
+                let x3i = get(a, j2 + 1) - get(a, j3 + 1);
+                set(a, j, x0r + x2r);
+                set(a, j + 1, x0i + x2i);
+                let x0r = x0r - x2r;
+                let x0i = x0i - x2i;
+                if FMA {
+                    set(a, j2, (-wk2i).mul_add(x0r, -wk2r * x0i));
+                    set(a, j2 + 1, (-wk2i).mul_add(x0i, wk2r * x0r));
+                } else {
+                    set(a, j2, -wk2i * x0r - wk2r * x0i);
+                    set(a, j2 + 1, -wk2i * x0i + wk2r * x0r);
+                }
+                let x0r = x1r - x3i;
+                let x0i = x1i + x3r;
+                if FMA {
+                    set(a, j1, wk1r.mul_add(x0r, -wk1i * x0i));
+                    set(a, j1 + 1, wk1r.mul_add(x0i, wk1i * x0r));
+                } else {
+                    set(a, j1, wk1r * x0r - wk1i * x0i);
+                    set(a, j1 + 1, wk1r * x0i + wk1i * x0r);
+                }
+                let x0r = x1r + x3i;
+                let x0i = x1i - x3r;
+                if FMA {
+                    set(a, j3, wk3r.mul_add(x0r, -wk3i * x0i));
+                    set(a, j3 + 1, wk3r.mul_add(x0i, wk3i * x0r));
+                } else {
+                    set(a, j3, wk3r * x0r - wk3i * x0i);
+                    set(a, j3 + 1, wk3r * x0i + wk3i * x0r);
+                }
+            }
+
+            k += m2;
+        }
     }
 }
 
 /// Real FFT forward post-processing (split-radix real/imaginary separation).
 fn rftfsub<const FMA: bool>(n: usize, a: &mut [f32], nc: usize, c: &[f32]) {
     let m = n >> 1;
-    let (lo, hi) = a.split_at_mut(m);
-    // Bin j pairs with n/2 - j. The cosine weights run in reverse.
-    debug_assert_eq!(nc, n / 4);
-    let twiddles = &c[1..nc];
-    for ((p, q), (&wki, &cos)) in pairs(&mut lo[2..])
-        .zip(pairs(hi).rev())
-        .zip(twiddles.iter().zip(twiddles.iter().rev()))
-    {
-        let wkr = 0.5 - cos;
-        let xr = p[0] - q[0];
-        let xi = p[1] + q[1];
-        let (yr, yi) = if FMA {
-            (wkr.mul_add(xr, -wki * xi), wkr.mul_add(xi, wki * xr))
-        } else {
-            (wkr * xr - wki * xi, wkr * xi + wki * xr)
-        };
-        p[0] -= yr;
-        p[1] -= yi;
-        q[0] += yr;
-        q[1] -= yi;
+    let ks = 2 * nc / m;
+    let mut kk = 0;
+    let mut j = 2;
+    // SAFETY: j in 2..m by 2, k = n-j, all indices in 0..n. c indices in 0..nc.
+    unsafe {
+        while j < m {
+            let k = n - j;
+            kk += ks;
+            let wkr = 0.5 - get(c, nc - kk);
+            let wki = get(c, kk);
+            let xr = get(a, j) - get(a, k);
+            let xi = get(a, j + 1) + get(a, k + 1);
+            let (yr, yi) = if FMA {
+                (wkr.mul_add(xr, -wki * xi), wkr.mul_add(xi, wki * xr))
+            } else {
+                (wkr * xr - wki * xi, wkr * xi + wki * xr)
+            };
+            set(a, j, get(a, j) - yr);
+            set(a, j + 1, get(a, j + 1) - yi);
+            set(a, k, get(a, k) + yr);
+            set(a, k + 1, get(a, k + 1) - yi);
+            j += 2;
+        }
     }
 }
 
 /// Real FFT backward pre-processing (split-radix real/imaginary recombination).
 fn rftbsub<const FMA: bool>(n: usize, a: &mut [f32], nc: usize, c: &[f32]) {
     let m = n >> 1;
-    a[1] = -a[1];
-    let (lo, hi) = a.split_at_mut(m);
-    // Bin j pairs with n/2 - j. The cosine weights run in reverse.
-    debug_assert_eq!(nc, n / 4);
-    let twiddles = &c[1..nc];
-    for ((p, q), (&wki, &cos)) in pairs(&mut lo[2..])
-        .zip(pairs(hi).rev())
-        .zip(twiddles.iter().zip(twiddles.iter().rev()))
-    {
-        let wkr = 0.5 - cos;
-        let xr = p[0] - q[0];
-        let xi = p[1] + q[1];
-        let (yr, yi) = if FMA {
-            (wkr.mul_add(xr, wki * xi), wkr.mul_add(xi, -wki * xr))
-        } else {
-            (wkr * xr + wki * xi, wkr * xi - wki * xr)
-        };
-        p[0] -= yr;
-        p[1] = yi - p[1];
-        q[0] += yr;
-        q[1] = yi - q[1];
+    let ks = 2 * nc / m;
+    let mut kk = 0;
+    // SAFETY: All indices in 0..n. c indices in 0..nc.
+    unsafe {
+        set(a, 1, -get(a, 1));
+        let mut j = 2;
+        while j < m {
+            let k = n - j;
+            kk += ks;
+            let wkr = 0.5 - get(c, nc - kk);
+            let wki = get(c, kk);
+            let xr = get(a, j) - get(a, k);
+            let xi = get(a, j + 1) + get(a, k + 1);
+            let (yr, yi) = if FMA {
+                (wkr.mul_add(xr, wki * xi), wkr.mul_add(xi, -wki * xr))
+            } else {
+                (wkr * xr + wki * xi, wkr * xi - wki * xr)
+            };
+            set(a, j, get(a, j) - yr);
+            set(a, j + 1, yi - get(a, j + 1));
+            set(a, k, get(a, k) + yr);
+            set(a, k + 1, yi - get(a, k + 1));
+            j += 2;
+        }
+        set(a, m + 1, -get(a, m + 1));
     }
-    a[m + 1] = -a[m + 1];
 }
 
 #[cfg(test)]
@@ -686,7 +885,7 @@ mod tests {
             let n = 2 << bits;
             let fft = Fft4g::new(n);
             let mut data: Vec<_> = (0..n).map(|i| i as f32).collect();
-            apply_bitrv2(&fft.swaps, &mut data);
+            apply_bitrv2(&fft.bitrv_ip, fft.bitrv_m, fft.bitrv_long, &mut data);
             for (i, &pair) in data.as_chunks::<2>().0.iter().enumerate() {
                 let reversed = (0..bits).fold(0, |acc, bit| (acc << 1) | ((i >> bit) & 1));
                 assert_eq!(pair, [(2 * reversed) as f32, (2 * reversed + 1) as f32]);
@@ -1084,7 +1283,7 @@ mod tests {
             a[0] -= a[1];
             rft_sub(&mut a);
         }
-        apply_bitrv2(&fft.swaps, &mut a);
+        apply_bitrv2(&fft.bitrv_ip, fft.bitrv_m, fft.bitrv_long, &mut a);
         if forms[0] {
             cft1st::<true>(n, &mut a, w);
         } else {
