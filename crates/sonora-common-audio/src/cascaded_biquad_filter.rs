@@ -67,41 +67,15 @@ impl CascadedBiQuadFilter {
             y.copy_from_slice(x);
             return;
         }
+        if let [bq0, bq1, bq2] = self.biquads.as_mut_slice() {
+            Self::apply_three_biquads::<FMA>(x, y, bq0, bq1, bq2);
+            return;
+        }
         Self::apply_biquad::<FMA>(x, y, &mut self.biquads[0]);
         for k in 1..self.biquads.len() {
             // Split borrow: process y in-place through remaining stages.
             let (_, rest) = self.biquads.split_at_mut(k);
-            let bq = &mut rest[0];
-            // In-place: read from y, write to y.
-            let c_b_0 = bq.coefficients.b[0];
-            let c_b_1 = bq.coefficients.b[1];
-            let c_b_2 = bq.coefficients.b[2];
-            let c_a_0 = bq.coefficients.a[0];
-            let c_a_1 = bq.coefficients.a[1];
-            let mut m_x_0 = bq.x[0];
-            let mut m_x_1 = bq.x[1];
-            let mut m_y_0 = bq.y[0];
-            let mut m_y_1 = bq.y[1];
-            for v in y.iter_mut() {
-                let tmp = *v;
-                *v = if FMA {
-                    c_b_0.mul_add(
-                        tmp,
-                        c_b_1.mul_add(
-                            m_x_0,
-                            c_b_2.mul_add(m_x_1, (-c_a_0).mul_add(m_y_0, -c_a_1 * m_y_1)),
-                        ),
-                    )
-                } else {
-                    c_b_0 * tmp + c_b_1 * m_x_0 + c_b_2 * m_x_1 - c_a_0 * m_y_0 - c_a_1 * m_y_1
-                };
-                m_x_1 = m_x_0;
-                m_x_0 = tmp;
-                m_y_1 = m_y_0;
-                m_y_0 = *v;
-            }
-            bq.x = [m_x_0, m_x_1];
-            bq.y = [m_y_0, m_y_1];
+            Self::apply_biquad_in_place::<FMA>(y, &mut rest[0]);
         }
     }
 
@@ -119,36 +93,12 @@ impl CascadedBiQuadFilter {
     /// crates inline `process_in_place`, and forcing this body into it would
     /// change how they inline the filter.
     fn process_in_place_with<const FMA: bool>(&mut self, y: &mut [f32]) {
+        if let [bq0, bq1, bq2] = self.biquads.as_mut_slice() {
+            Self::apply_three_biquads_in_place::<FMA>(y, bq0, bq1, bq2);
+            return;
+        }
         for bq in &mut self.biquads {
-            let c_b_0 = bq.coefficients.b[0];
-            let c_b_1 = bq.coefficients.b[1];
-            let c_b_2 = bq.coefficients.b[2];
-            let c_a_0 = bq.coefficients.a[0];
-            let c_a_1 = bq.coefficients.a[1];
-            let mut m_x_0 = bq.x[0];
-            let mut m_x_1 = bq.x[1];
-            let mut m_y_0 = bq.y[0];
-            let mut m_y_1 = bq.y[1];
-            for v in y.iter_mut() {
-                let tmp = *v;
-                *v = if FMA {
-                    c_b_0.mul_add(
-                        tmp,
-                        c_b_1.mul_add(
-                            m_x_0,
-                            c_b_2.mul_add(m_x_1, (-c_a_0).mul_add(m_y_0, -c_a_1 * m_y_1)),
-                        ),
-                    )
-                } else {
-                    c_b_0 * tmp + c_b_1 * m_x_0 + c_b_2 * m_x_1 - c_a_0 * m_y_0 - c_a_1 * m_y_1
-                };
-                m_x_1 = m_x_0;
-                m_x_0 = tmp;
-                m_y_1 = m_y_0;
-                m_y_0 = *v;
-            }
-            bq.x = [m_x_0, m_x_1];
-            bq.y = [m_y_0, m_y_1];
+            Self::apply_biquad_in_place::<FMA>(y, bq);
         }
     }
 
@@ -159,37 +109,144 @@ impl CascadedBiQuadFilter {
         }
     }
 
+    #[inline(always)]
+    fn eval_biquad<const FMA: bool>(
+        c: &BiQuadCoefficients,
+        input: f32,
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+    ) -> f32 {
+        if FMA {
+            c.b[0].mul_add(
+                input,
+                c.b[1].mul_add(x0, c.b[2].mul_add(x1, (-c.a[0]).mul_add(y0, -c.a[1] * y1))),
+            )
+        } else {
+            c.b[0] * input + c.b[1] * x0 + c.b[2] * x1 - c.a[0] * y0 - c.a[1] * y1
+        }
+    }
+
+    fn apply_biquad_in_place<const FMA: bool>(y: &mut [f32], bq: &mut BiQuad) {
+        let c = bq.coefficients;
+        let [mut x0, mut x1] = bq.x;
+        let [mut y0, mut y1] = bq.y;
+        for v in y.iter_mut() {
+            let tmp = *v;
+            let out = Self::eval_biquad::<FMA>(&c, tmp, x0, x1, y0, y1);
+            *v = out;
+            x1 = x0;
+            x0 = tmp;
+            y1 = y0;
+            y0 = out;
+        }
+        bq.x = [x0, x1];
+        bq.y = [y0, y1];
+    }
+
+    /// Single-pass fused 3-stage cascade (used by WebRTC's 16/32/48 kHz HPF).
+    /// Because stage `k`'s output history equals stage `k + 1`'s input history,
+    /// all three stages share 8 state scalars instead of 12, eliminating stack
+    /// spills and two full buffer passes while preserving exact IEEE-754 order.
+    fn apply_three_biquads<const FMA: bool>(
+        x: &[f32],
+        y: &mut [f32],
+        bq0: &mut BiQuad,
+        bq1: &mut BiQuad,
+        bq2: &mut BiQuad,
+    ) {
+        debug_assert_eq!(x.len(), y.len());
+        debug_assert_eq!(bq0.y.map(f32::to_bits), bq1.x.map(f32::to_bits));
+        debug_assert_eq!(bq1.y.map(f32::to_bits), bq2.x.map(f32::to_bits));
+
+        let c0 = &bq0.coefficients;
+        let c1 = &bq1.coefficients;
+        let c2 = &bq2.coefficients;
+        let [mut x0, mut x1] = bq0.x;
+        let [mut y00, mut y01] = bq0.y;
+        let [mut y10, mut y11] = bq1.y;
+        let [mut y20, mut y21] = bq2.y;
+
+        for (&xi, yi) in x.iter().zip(y.iter_mut()) {
+            let s0 = Self::eval_biquad::<FMA>(c0, xi, x0, x1, y00, y01);
+            let s1 = Self::eval_biquad::<FMA>(c1, s0, y00, y01, y10, y11);
+            let s2 = Self::eval_biquad::<FMA>(c2, s1, y10, y11, y20, y21);
+            *yi = s2;
+            x1 = x0;
+            x0 = xi;
+            y01 = y00;
+            y00 = s0;
+            y11 = y10;
+            y10 = s1;
+            y21 = y20;
+            y20 = s2;
+        }
+
+        bq0.x = [x0, x1];
+        bq0.y = [y00, y01];
+        bq1.x = [y00, y01];
+        bq1.y = [y10, y11];
+        bq2.x = [y10, y11];
+        bq2.y = [y20, y21];
+    }
+
+    fn apply_three_biquads_in_place<const FMA: bool>(
+        y: &mut [f32],
+        bq0: &mut BiQuad,
+        bq1: &mut BiQuad,
+        bq2: &mut BiQuad,
+    ) {
+        debug_assert_eq!(bq0.y.map(f32::to_bits), bq1.x.map(f32::to_bits));
+        debug_assert_eq!(bq1.y.map(f32::to_bits), bq2.x.map(f32::to_bits));
+
+        let c0 = &bq0.coefficients;
+        let c1 = &bq1.coefficients;
+        let c2 = &bq2.coefficients;
+        let [mut x0, mut x1] = bq0.x;
+        let [mut y00, mut y01] = bq0.y;
+        let [mut y10, mut y11] = bq1.y;
+        let [mut y20, mut y21] = bq2.y;
+
+        for v in y.iter_mut() {
+            let xi = *v;
+            let s0 = Self::eval_biquad::<FMA>(c0, xi, x0, x1, y00, y01);
+            let s1 = Self::eval_biquad::<FMA>(c1, s0, y00, y01, y10, y11);
+            let s2 = Self::eval_biquad::<FMA>(c2, s1, y10, y11, y20, y21);
+            *v = s2;
+            x1 = x0;
+            x0 = xi;
+            y01 = y00;
+            y00 = s0;
+            y11 = y10;
+            y10 = s1;
+            y21 = y20;
+            y20 = s2;
+        }
+
+        bq0.x = [x0, x1];
+        bq0.y = [y00, y01];
+        bq1.x = [y00, y01];
+        bq1.y = [y10, y11];
+        bq2.x = [y10, y11];
+        bq2.y = [y20, y21];
+    }
+
     fn apply_biquad<const FMA: bool>(x: &[f32], y: &mut [f32], bq: &mut BiQuad) {
         debug_assert_eq!(x.len(), y.len());
-        let c_b_0 = bq.coefficients.b[0];
-        let c_b_1 = bq.coefficients.b[1];
-        let c_b_2 = bq.coefficients.b[2];
-        let c_a_0 = bq.coefficients.a[0];
-        let c_a_1 = bq.coefficients.a[1];
-        let mut m_x_0 = bq.x[0];
-        let mut m_x_1 = bq.x[1];
-        let mut m_y_0 = bq.y[0];
-        let mut m_y_1 = bq.y[1];
-        for (xi, yi) in x.iter().zip(y.iter_mut()) {
-            let tmp = *xi;
-            *yi = if FMA {
-                c_b_0.mul_add(
-                    tmp,
-                    c_b_1.mul_add(
-                        m_x_0,
-                        c_b_2.mul_add(m_x_1, (-c_a_0).mul_add(m_y_0, -c_a_1 * m_y_1)),
-                    ),
-                )
-            } else {
-                c_b_0 * tmp + c_b_1 * m_x_0 + c_b_2 * m_x_1 - c_a_0 * m_y_0 - c_a_1 * m_y_1
-            };
-            m_x_1 = m_x_0;
-            m_x_0 = tmp;
-            m_y_1 = m_y_0;
-            m_y_0 = *yi;
+        let c = bq.coefficients;
+        let [mut x0, mut x1] = bq.x;
+        let [mut y0, mut y1] = bq.y;
+        for (&xi, yi) in x.iter().zip(y.iter_mut()) {
+            let out = Self::eval_biquad::<FMA>(&c, xi, x0, x1, y0, y1);
+            *yi = out;
+            x1 = x0;
+            x0 = xi;
+            y1 = y0;
+            y0 = out;
         }
-        bq.x = [m_x_0, m_x_1];
-        bq.y = [m_y_0, m_y_1];
+        bq.x = [x0, x1];
+        bq.y = [y0, y1];
     }
 }
 
@@ -368,5 +425,82 @@ mod tests {
         filter.process(&input, &mut output);
         // Two stages should further smooth the impulse response.
         assert!(output[0].abs() < 0.25);
+    }
+
+    /// 3-stage fused fast path matches stage-by-stage reference bit-for-bit
+    /// across multiple frames, chunk sizes, and both `FMA = false` and `FMA = true`.
+    #[test]
+    fn three_stage_fused_matches_reference_bit_exact_plain_and_fma() {
+        let hpf_48khz = [
+            BiQuadCoefficients {
+                b: [
+                    0.9213790163564168_f32,
+                    -1.8427552370064049_f32,
+                    0.9213790163564168_f32,
+                ],
+                a: [-1.9604500061078971_f32, 0.9611862979079667_f32],
+            },
+            BiQuadCoefficients {
+                b: [1.0, -1.9999789078432082_f32, 1.0],
+                a: [-1.9923834169149972_f32, 0.9926001112941157_f32],
+            },
+            BiQuadCoefficients {
+                b: [1.0, -1.9999632520325810_f32, 1.0],
+                a: [-1.9983570340145236_f32, 0.9984928491805198_f32],
+            },
+        ];
+
+        for len in [0usize, 1, 2, 3, 160, 480] {
+            let full_len = len * 4;
+            let signal: Vec<f32> = (0..full_len)
+                .map(|i| {
+                    if i == 0 {
+                        -0.0_f32
+                    } else {
+                        ((i as f32 * 0.618_034).fract() - 0.5) * 2.0
+                    }
+                })
+                .collect();
+
+            let ref_plain = bits(&reference_cascade(&hpf_48khz, &signal, false));
+            let ref_fma = bits(&reference_cascade(&hpf_48khz, &signal, true));
+            if full_len >= 16 {
+                assert_ne!(ref_plain, ref_fma);
+            }
+
+            // Stream across 4 consecutive frames to verify state carry-over.
+            let mut f_proc_plain = CascadedBiQuadFilter::new(&hpf_48khz);
+            let mut f_ip_plain = CascadedBiQuadFilter::new(&hpf_48khz);
+            let mut f_proc_fma = CascadedBiQuadFilter::new(&hpf_48khz);
+            let mut f_ip_fma = CascadedBiQuadFilter::new(&hpf_48khz);
+
+            let mut out_proc_plain = Vec::with_capacity(full_len);
+            let mut out_ip_plain = Vec::with_capacity(full_len);
+            let mut out_proc_fma = Vec::with_capacity(full_len);
+            let mut out_ip_fma = Vec::with_capacity(full_len);
+
+            for frame in 0..4 {
+                let slice = &signal[frame * len..(frame + 1) * len];
+                let mut y = vec![0.0_f32; len];
+                f_proc_plain.process_with::<false>(slice, &mut y);
+                out_proc_plain.extend_from_slice(&y);
+
+                let mut ip = slice.to_vec();
+                f_ip_plain.process_in_place_with::<false>(&mut ip);
+                out_ip_plain.extend_from_slice(&ip);
+
+                f_proc_fma.process_with::<true>(slice, &mut y);
+                out_proc_fma.extend_from_slice(&y);
+
+                let mut ip = slice.to_vec();
+                f_ip_fma.process_in_place_with::<true>(&mut ip);
+                out_ip_fma.extend_from_slice(&ip);
+            }
+
+            assert_eq!(bits(&out_proc_plain), ref_plain, "process plain len={len}");
+            assert_eq!(bits(&out_ip_plain), ref_plain, "in_place plain len={len}");
+            assert_eq!(bits(&out_proc_fma), ref_fma, "process fma len={len}");
+            assert_eq!(bits(&out_ip_fma), ref_fma, "in_place fma len={len}");
+        }
     }
 }
