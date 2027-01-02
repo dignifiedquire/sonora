@@ -219,7 +219,7 @@ impl FilterDelay {
 #[derive(Debug)]
 struct FilteringQualityAnalyzer {
     use_linear_filter: bool,
-    startup_blocks: f32,
+    startup_blocks: usize,
     overall_usable_linear_estimates: bool,
     filter_update_blocks_since_reset: usize,
     filter_update_blocks_since_start: usize,
@@ -231,8 +231,11 @@ impl FilteringQualityAnalyzer {
     fn new(config: &EchoCanceller3Config, num_capture_channels: usize) -> Self {
         Self {
             use_linear_filter: config.filter.use_linear_filter,
-            startup_blocks: NUM_BLOCKS_PER_SECOND as f32
-                * config.filter.startup_linear_estimate_seconds,
+            // For a valid threshold this integer compare equals upstream's float compare
+            // `blocks > kNumBlocksPerSecond * 0.4f` and matches its compiled code.
+            startup_blocks: (NUM_BLOCKS_PER_SECOND as f32
+                * config.filter.startup_linear_estimate_seconds)
+                as usize,
             overall_usable_linear_estimates: false,
             filter_update_blocks_since_reset: 0,
             filter_update_blocks_since_start: 0,
@@ -270,7 +273,7 @@ impl FilteringQualityAnalyzer {
         self.convergence_seen = self.convergence_seen || any_filter_converged;
 
         let sufficient_data_to_converge_at_startup =
-            self.filter_update_blocks_since_start as f32 > self.startup_blocks;
+            self.filter_update_blocks_since_start > self.startup_blocks;
         let sufficient_data_to_converge_at_reset = sufficient_data_to_converge_at_startup
             && self.filter_update_blocks_since_reset as f32 > NUM_BLOCKS_PER_SECOND as f32 * 0.2;
 
