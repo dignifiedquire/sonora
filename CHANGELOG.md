@@ -2,8 +2,6 @@
 
 ## 0.4.0
 
-The version is 0.4.0 because of the breaking changes below. `sonora-aec3` and `sonora-agc2` take `SimdBackend` in their public API, so the `sonora-simd` change breaks them too. Code that uses only the `sonora` crate compiles unchanged, though the behaviour changes alter the output for some callers.
-
 ### Breaking changes
 
 - `sonora-simd`: safe code could reach undefined behaviour in release builds through `SimdBackend` (#68, reported by Vlad George Iftode). The methods that take several slices are now `unsafe fn`, because their slices must have equal lengths; C++ checks that only in debug builds as well. `SimdBackend::Sse2` and `SimdBackend::Avx2` are now `#[non_exhaustive]`, so only `detect_backend()` and `available_backends()` create them, and code outside the crate matches them as `SimdBackend::Avx2 { .. }`. The generated code does not change.
