@@ -24,11 +24,9 @@ dumps, data dumps, telemetry histograms and the neural residual echo estimator.
 These deviations change audio output, ordered by how many configurations they
 reach:
 
-1. **High-pass filter band.** With echo cancellation or noise suppression on
-   and `high_pass_filter` unset, upstream still filters the full band, because
-   `apply_in_full_band` defaults to true. Sonora filters only the lowest band.
-   This changes output at 32 and 48 kHz
-   (`crates/sonora/src/audio_processing_impl.rs:1277`).
+1. **High-pass filter band.** Fixed in #65. With echo cancellation or noise
+   suppression on and `high_pass_filter` unset, sonora filters the full band,
+   as upstream.
 2. **Multi-channel noise suppression.** Upstream applies one Wiener filter to
    all channels, the per-bin minimum of the channels' filters, and shares the
    silent-frame check. Sonora runs an independent suppressor per channel and
@@ -54,8 +52,8 @@ reach:
    upstream. 32-bit ARM runs scalar code. These cause rounding differences
    only.
 
-The C++ comparison tests miss items 1, 2 and 4. They use a pipeline tolerance
-of 0.2 and a low-frequency test signal (`crates/sonora-bench/tests/cpp_comparison.rs:34`).
+The C++ comparison tests miss items 2 and 4. They use a pipeline tolerance
+of 1e-3 and a low-frequency test signal (`crates/sonora-bench/tests/cpp_comparison.rs:34`).
 
 ## Pipeline and API
 
@@ -67,7 +65,7 @@ of 0.2 and a low-frequency test signal (`crates/sonora-bench/tests/cpp_compariso
 | Adaptive capture mixing: `DownmixMethod::kAdaptive`, `capture_downmix_method_stereo_aec`, `capture_mixer/` | Missing | Default upstream since M160. See UPSTREAM.md. |
 | Adaptive downmix of stereo to mono | Field-trial only | `WebRTC-ApmAdaptiveCaptureDownmixing` |
 | `pre_amplifier`, `capture_level_adjustment` | Ported | Emulated mic gain matches upstream. Summary item 6, fixed in #80. |
-| `high_pass_filter` | Ported with deviation | Band choice when unset, summary item 1. |
+| `high_pass_filter` | Ported | Band choice when unset, summary item 1, fixed in #65. |
 | `echo_canceller`, `enforce_high_pass_filtering` | Ported | `mobile_mode` was removed upstream. |
 | `export_linear_aec_output`, `GetLinearAecOutput` | Missing | AEC3 fills the linear output internally but nothing exposes it. |
 | `noise_suppression` levels (6, 12, 18, 21 dB) | Ported | |
@@ -177,8 +175,9 @@ delay, statistics and version.
   `proc_sample_rate_hz`.
 - The f32 functions reject more than 8 channels with `WapError::NullPointer`.
   The i16 functions have no limit.
-- It drops `apply_in_full_band` when the high-pass filter is disabled, which
-  feeds summary item 1.
+- It drops `apply_in_full_band` when the high-pass filter is disabled. A
+  filter that echo cancellation or noise suppression forces then runs on the
+  full band, where upstream honours `apply_in_full_band = false`.
 
 ## Method
 
