@@ -94,13 +94,14 @@ of 0.2 and a low-frequency test signal (`crates/sonora-bench/tests/cpp_compariso
 ## Echo cancellation (AEC3)
 
 `EchoCanceller3Config` matches upstream field by field, including defaults,
-`Validate()` and the default multichannel config. Upstream has not changed the
-header since M145. Every AEC3 module is ported.
+`Validate()` and the default multichannel config, and adds one field. Upstream
+has not changed the header since M145. Every AEC3 module is ported.
 
 | Feature | Status | Notes |
 |---|---|---|
 | Config, validation, multichannel default | Ported | |
 | `transparent_mode` (sonora only, replaces a field trial) | Ported | Applies to mono and multichannel render, as the field trial does. Summary item 7, fixed in #81. |
+| `filter.startup_linear_estimate_seconds` (sonora only) | Ported | Upstream hard-codes the 0.4 s default (#60). |
 | Stereo detection and config switching | Ported | |
 | Render high-pass filter, capture delay, saturation detection | Ported | |
 | Metrics: ERL, ERLE, delay | Ported | |
