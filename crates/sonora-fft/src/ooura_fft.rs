@@ -150,6 +150,15 @@ const RDFT_WK3RI_SECOND: [f32; 16] = [
 )]
 pub fn forward(a: &mut [f32; FFT_SIZE]) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") {
+        use crate::ooura_fft_avx2::forward_avx2;
+
+        // SAFETY: AVX2 support verified above.
+        unsafe { forward_avx2(a) };
+        return;
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if is_x86_feature_detected!("sse2") {
         forward_sse2(a);
         return;
@@ -178,6 +187,15 @@ pub fn forward(a: &mut [f32; FFT_SIZE]) {
     reason = "return needed for cfg-gated fallthrough"
 )]
 pub fn inverse(a: &mut [f32; FFT_SIZE]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if is_x86_feature_detected!("avx2") {
+        use crate::ooura_fft_avx2::inverse_avx2;
+
+        // SAFETY: AVX2 support verified above.
+        unsafe { inverse_avx2(a) };
+        return;
+    }
+
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if is_x86_feature_detected!("sse2") {
         inverse_sse2(a);
@@ -983,6 +1001,84 @@ mod tests {
                     "inverse mismatch at {i}: scalar={}, sse2={}",
                     scalar_inv[i],
                     simd_inv[i]
+                );
+            }
+        }
+    }
+
+    /// Verify AVX2 forward/inverse FFT are 0-ULP bit-exact with SSE2.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_matches_sse2_bit_exact() {
+        use std::array::from_fn;
+
+        use crate::ooura_fft_avx2::{forward_avx2, inverse_avx2};
+
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        let mut rng: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_f32 = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32 / (1u64 << 24) as f32) * 2000.0 - 1000.0
+        };
+
+        let mut signals: Vec<[f32; FFT_SIZE]> = vec![
+            [0.0; FFT_SIZE],
+            [-0.0; FFT_SIZE],
+            [1.0; FFT_SIZE],
+            from_fn(|i| i as f32 * 0.01),
+            from_fn(|i| (i as f32 * 0.1).sin()),
+            from_fn(|i| if i % 2 == 0 { 0.5 } else { -0.3 }),
+        ];
+        for idx in 0..FFT_SIZE {
+            let mut imp = [0.0f32; FFT_SIZE];
+            imp[idx] = 1.0;
+            signals.push(imp);
+        }
+        for _ in 0..200 {
+            signals.push(from_fn(|_| next_f32()));
+        }
+
+        for (case_idx, signal) in signals.iter().enumerate() {
+            let mut sse = *signal;
+            forward_sse2(&mut sse);
+
+            let mut avx = *signal;
+            // SAFETY: AVX2 support verified above.
+            unsafe { forward_avx2(&mut avx) };
+
+            for i in 0..FFT_SIZE {
+                assert_eq!(
+                    avx[i].to_bits(),
+                    sse[i].to_bits(),
+                    "forward bit mismatch case {case_idx} index {i}: avx={} ({:#010x}), sse={:?} ({:#010x})",
+                    avx[i],
+                    avx[i].to_bits(),
+                    sse[i],
+                    sse[i].to_bits()
+                );
+            }
+
+            let mut sse_inv = sse;
+            inverse_sse2(&mut sse_inv);
+
+            let mut avx_inv = sse;
+            // SAFETY: AVX2 support verified above.
+            unsafe { inverse_avx2(&mut avx_inv) };
+
+            for i in 0..FFT_SIZE {
+                assert_eq!(
+                    avx_inv[i].to_bits(),
+                    sse_inv[i].to_bits(),
+                    "inverse bit mismatch case {case_idx} index {i}: avx={} ({:#010x}), sse={:?} ({:#010x})",
+                    avx_inv[i],
+                    avx_inv[i].to_bits(),
+                    sse_inv[i],
+                    sse_inv[i].to_bits()
                 );
             }
         }
