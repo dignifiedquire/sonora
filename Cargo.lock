@@ -1338,7 +1338,7 @@ checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 
 [[package]]
 name = "sonora"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "sonora-aec3"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proptest",
  "sonora-common-audio",
@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "sonora-agc2"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "derive_more",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "sonora-common-audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "derive_more",
  "sonora-simd",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "sonora-ffi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cbindgen",
  "sonora",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "sonora-fft"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proptest",
  "sonora-simd",
@@ -1409,14 +1409,14 @@ dependencies = [
 
 [[package]]
 name = "sonora-ns"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "sonora-fft",
 ]
 
 [[package]]
 name = "sonora-simd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpufeatures",
 ]
