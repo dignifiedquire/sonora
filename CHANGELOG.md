@@ -10,6 +10,7 @@
 - Emulated mic gain: with `capture_level_adjustment.analog_mic_gain_emulation`, a change of the emulated level now counts as an input volume change, as upstream. AGC2 then resets its speech level estimator and saturation protector, and the echo canceller sees an echo path gain change. `set_stream_analog_level()` also clears the previous recommendation, so `recommended_stream_analog_level()` returns the set level until the next frame is processed (#80 by offlineartisan).
 - AEC3 transparent mode: `TransparentModeType::Hmm` now also applies after stereo render is detected, as upstream's field trial does. AEC3 used to fall back to the legacy detector then, so output changes for callers using `Hmm` with stereo render (#81 by offlineartisan).
 - Noise suppression: after `set_capture_output_used(false)`, noise suppression keeps updating its estimates but skips filtering, as upstream. Muted output is no longer filtered, so the first frames after unmuting change. A noise suppressor rebuilt while muted filters again, also as upstream (#82 by offlineartisan).
+- Biquad filters on AArch64 and on x86 built with `fma`: the high-pass filter and the AEC3 decimator now fuse their recursion in the order clang compiles upstream's expression to. Each output waits on two fused operations instead of four, and the full pipeline is 9-16% faster on those targets. The output changes by small rounding amounts and stays about as close to C++ as before (#91).
 
 ### Breaking changes
 

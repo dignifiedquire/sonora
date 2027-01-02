@@ -57,10 +57,11 @@ impl CascadedBiQuadFilter {
         self.process_with::<NATIVE_FMA>(x, y);
     }
 
-    /// [`Self::process`], with the recursion fused by [`f32::mul_add`] if
-    /// `FMA`, else in the C++ expression and its operation order. The public
-    /// methods pass [`NATIVE_FMA`]; the tests run both forms. Always inlined,
-    /// so that LLVM optimizes this body as part of `process`.
+    /// [`Self::process`], with the C++ expression in its operation order,
+    /// fused by [`f32::mul_add`] if `FMA`. The feedback terms come last, so
+    /// each output waits on two fused operations. The public methods pass
+    /// [`NATIVE_FMA`], and the tests run both forms. Always inlined, so that
+    /// LLVM optimizes this body as part of `process`.
     #[inline(always)]
     fn process_with<const FMA: bool>(&mut self, x: &[f32], y: &mut [f32]) {
         if self.biquads.is_empty() {
@@ -85,11 +86,11 @@ impl CascadedBiQuadFilter {
             for v in y.iter_mut() {
                 let tmp = *v;
                 *v = if FMA {
-                    c_b_0.mul_add(
-                        tmp,
-                        c_b_1.mul_add(
-                            m_x_0,
-                            c_b_2.mul_add(m_x_1, (-c_a_0).mul_add(m_y_0, -c_a_1 * m_y_1)),
+                    (-c_a_1).mul_add(
+                        m_y_1,
+                        (-c_a_0).mul_add(
+                            m_y_0,
+                            c_b_2.mul_add(m_x_1, c_b_1.mul_add(m_x_0, c_b_0 * tmp)),
                         ),
                     )
                 } else {
@@ -132,11 +133,11 @@ impl CascadedBiQuadFilter {
             for v in y.iter_mut() {
                 let tmp = *v;
                 *v = if FMA {
-                    c_b_0.mul_add(
-                        tmp,
-                        c_b_1.mul_add(
-                            m_x_0,
-                            c_b_2.mul_add(m_x_1, (-c_a_0).mul_add(m_y_0, -c_a_1 * m_y_1)),
+                    (-c_a_1).mul_add(
+                        m_y_1,
+                        (-c_a_0).mul_add(
+                            m_y_0,
+                            c_b_2.mul_add(m_x_1, c_b_1.mul_add(m_x_0, c_b_0 * tmp)),
                         ),
                     )
                 } else {
@@ -173,11 +174,11 @@ impl CascadedBiQuadFilter {
         for (xi, yi) in x.iter().zip(y.iter_mut()) {
             let tmp = *xi;
             *yi = if FMA {
-                c_b_0.mul_add(
-                    tmp,
-                    c_b_1.mul_add(
-                        m_x_0,
-                        c_b_2.mul_add(m_x_1, (-c_a_0).mul_add(m_y_0, -c_a_1 * m_y_1)),
+                (-c_a_1).mul_add(
+                    m_y_1,
+                    (-c_a_0).mul_add(
+                        m_y_0,
+                        c_b_2.mul_add(m_x_1, c_b_1.mul_add(m_x_0, c_b_0 * tmp)),
                     ),
                 )
             } else {
@@ -264,7 +265,7 @@ mod tests {
         }
     }
 
-    /// Reference cascade: the fused `mul_add` chain, or the C++ expression
+    /// Reference cascade: the C++ expression, fused left to right if `fused`:
     /// `c_b_0 * tmp + c_b_1 * m_x_0 + c_b_2 * m_x_1 - c_a_0 * m_y_0 - c_a_1 * m_y_1`.
     fn reference_cascade(coeffs: &[BiQuadCoefficients], x: &[f32], fused: bool) -> Vec<f32> {
         let mut y = x.to_vec();
@@ -273,9 +274,9 @@ mod tests {
             for v in &mut y {
                 let tmp = *v;
                 *v = if fused {
-                    c.b[0].mul_add(
-                        tmp,
-                        c.b[1].mul_add(x0, c.b[2].mul_add(x1, (-c.a[0]).mul_add(y0, -c.a[1] * y1))),
+                    (-c.a[1]).mul_add(
+                        y1,
+                        (-c.a[0]).mul_add(y0, c.b[2].mul_add(x1, c.b[1].mul_add(x0, c.b[0] * tmp))),
                     )
                 } else {
                     c.b[0] * tmp + c.b[1] * x0 + c.b[2] * x1 - c.a[0] * y0 - c.a[1] * y1
