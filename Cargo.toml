@@ -65,6 +65,11 @@ excessive_precision = "allow"
 # DSP: exact C++ table values near known constants (e.g. PI)
 approx_constant = "allow"
 
+# cargo-release bumps only this workspace's lockfile, so the hook moves the
+# bench and fuzz lockfiles to the new versions before the release commit.
+[workspace.metadata.release]
+pre-release-hook = ["sh", "-c", "cargo metadata -q --format-version 1 --manifest-path \"$WORKSPACE_ROOT/crates/sonora-bench/Cargo.toml\" > /dev/null && cargo metadata -q --format-version 1 --manifest-path \"$WORKSPACE_ROOT/fuzz/Cargo.toml\" > /dev/null"]
+
 # Match C++ optimization level: -O3, LTO, single codegen unit
 [profile.release]
 lto = "thin"
