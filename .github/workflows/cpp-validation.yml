@@ -28,6 +28,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: davidB/rust-cargo-make@v1
+        with:
+          version: 0.37.24
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -75,6 +77,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: davidB/rust-cargo-make@v1
+        with:
+          version: 0.37.24
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'

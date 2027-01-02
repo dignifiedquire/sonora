@@ -126,7 +126,7 @@ pub(crate) fn compute_smoothed_log_magnitude_spectrum(
     let smooth = |x: f32, log_max: &mut f32, follow: &mut f32| -> f32 {
         let x = x.max(*log_max - 7.0).max(*follow - 1.5);
         *log_max = log_max.max(x);
-        *follow = follow.max(x).max(*follow - 1.5);
+        *follow = (*follow - 1.5).max(x);
         x
     };
 
@@ -213,19 +213,123 @@ mod tests {
         }
     }
 
-    #[test]
-    fn smoothed_log_magnitude_spectrum_basic() {
-        let bands_energy = [1.0_f32; OPUS_BANDS_24K_HZ];
-        let mut log_bands_energy = [0.0_f32; NUM_BANDS];
-        compute_smoothed_log_magnitude_spectrum(&bands_energy, &mut log_bands_energy);
-
-        // log10(1e-2 + 1.0) ≈ 0.00432
-        for (i, &lbe) in log_bands_energy.iter().enumerate().take(OPUS_BANDS_24K_HZ) {
+    fn assert_near_absolute(expected: &[f32], computed: &[f32], tolerance: f32) {
+        for (i, (e, c)) in expected.iter().zip(computed).enumerate() {
             assert!(
-                lbe > -0.1 && lbe < 0.1,
-                "log_bands_energy[{i}] = {lbe}, expected ~0"
+                (e - c).abs() <= tolerance,
+                "index {i}: expected {e}, got {c}"
             );
         }
+    }
+
+    #[test]
+    fn compute_smoothed_log_magnitude_spectrum_within_tolerance() {
+        let input: [f32; NUM_BANDS] = [
+            86.060_54,
+            275.668_33,
+            43.406_53,
+            6.541_897,
+            17.964_016,
+            8.090_919_5,
+            1.261_920_1,
+            1.212_702_6,
+            1.619_154_5,
+            0.508_935_3,
+            0.346_316_04,
+            0.237_035_42,
+            0.172_424_27,
+            0.271_657_17,
+            0.126_088_86,
+            0.139_967_11,
+            0.207_200_81,
+            0.155_893_07,
+            0.091_090_84,
+            0.033_391_4,
+            0.013_879_744,
+            0.011_973_355,
+        ];
+        let expected: [f32; NUM_BANDS] = [
+            1.934_854_5,
+            2.440_402_7,
+            1.637_655_1,
+            0.816_367_03,
+            1.254_645_1,
+            0.908_534_3,
+            0.104_459_83,
+            0.087_320_85,
+            0.211_962_25,
+            -0.284_886_8,
+            -0.448_164_64,
+            -0.607_240_8,
+            -0.738_917_35,
+            -0.550_279_2,
+            -0.866_177_44,
+            -0.824_004,
+            -0.663_138_57,
+            -0.780_171_75,
+            -0.995_288_2,
+            -1.362_596_3,
+            -1.621_970_3,
+            -1.658_103_6,
+        ];
+        let mut computed = [0.0; NUM_BANDS];
+        compute_smoothed_log_magnitude_spectrum(&input, &mut computed);
+        assert_near_absolute(&expected, &computed, 1e-5);
+    }
+
+    #[test]
+    fn compute_dct_within_tolerance() {
+        let input: [f32; NUM_BANDS] = [
+            0.232_155_62,
+            0.678_957_76,
+            0.220_818_97,
+            -0.077_363_93,
+            -0.559_227_05,
+            0.432_545_18,
+            0.353_900_64,
+            0.398_993_02,
+            0.409_774_33,
+            0.454_977_9,
+            0.300_520_7,
+            -0.010_286_616,
+            0.272_525_43,
+            0.098_067_55,
+            0.083_649,
+            0.046_226_885,
+            -0.033_228_103,
+            0.144_773_48,
+            -0.117_661_06,
+            -0.005_628_8,
+            -0.009_547_69,
+            -0.045_382_082,
+        ];
+        let expected: [f32; NUM_BANDS] = [
+            0.697_072_8,
+            0.442_711,
+            -0.293_156_7,
+            -0.060_711_503,
+            0.292_050_4,
+            0.489_301_35,
+            0.402_255_42,
+            0.134_404_73,
+            -0.086_305_99,
+            -0.199_605_69,
+            -0.234_511_87,
+            -0.413_774_64,
+            -0.388_507_16,
+            -0.032_798_115,
+            0.044_605_546,
+            0.112_466_65,
+            -0.050_096_966,
+            0.045_971_218,
+            -0.029_815_061,
+            -0.410_366_98,
+            -0.209_233_76,
+            -0.128_037_5,
+        ];
+        let mut computed = [0.0; NUM_BANDS];
+        compute_dct(&input, &compute_dct_table(), &mut computed);
+        assert_near_absolute(&expected, &computed, 1e-5);
     }
 
     #[test]

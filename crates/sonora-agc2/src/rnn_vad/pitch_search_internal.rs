@@ -41,7 +41,8 @@ fn compute_auto_correlation_single(
     debug_assert!(inverted_lag < REFINE_NUM_LAGS_24K_HZ);
     let x = &pitch_buffer[MAX_PITCH_24K_HZ..MAX_PITCH_24K_HZ + FRAME_SIZE_20MS_24K_HZ];
     let y = &pitch_buffer[inverted_lag..inverted_lag + FRAME_SIZE_20MS_24K_HZ];
-    backend.dot_product(x, y)
+    // SAFETY: both slices hold FRAME_SIZE_20MS_24K_HZ values.
+    unsafe { backend.dot_product(x, y) }
 }
 
 /// Pseudo-interpolation offset: returns -1, 0, or +1.
@@ -239,7 +240,8 @@ pub(crate) fn compute_sliding_frame_square_energies_24k_hz(
     debug_assert_eq!(y_energy.len(), REFINE_NUM_LAGS_24K_HZ);
 
     let frame_view = &pitch_buffer[..FRAME_SIZE_20MS_24K_HZ];
-    let mut yy = backend.dot_product(frame_view, frame_view);
+    // SAFETY: both arguments are the same slice.
+    let mut yy = unsafe { backend.dot_product(frame_view, frame_view) };
     y_energy[0] = yy;
     for inverted_lag in 0..MAX_PITCH_24K_HZ {
         yy -= pitch_buffer[inverted_lag] * pitch_buffer[inverted_lag];
@@ -274,7 +276,8 @@ pub(crate) fn compute_pitch_period_12k_hz(
     }
 
     let frame_view = &pitch_buffer[..FRAME_SIZE_20MS_12K_HZ + 1];
-    let mut denominator = 1.0 + backend.dot_product(frame_view, frame_view);
+    // SAFETY: both arguments are the same slice.
+    let mut denominator = 1.0 + unsafe { backend.dot_product(frame_view, frame_view) };
 
     let mut best = PitchCandidate {
         period_inverted_lag: 0,

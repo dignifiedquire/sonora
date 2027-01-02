@@ -1304,6 +1304,45 @@ mod tests {
     }
 
     #[test]
+    fn forced_high_pass_filter_matches_default_config() {
+        let forcing_configs = [
+            Config {
+                echo_canceller: Some(EchoCanceller::default()),
+                ..Default::default()
+            },
+            Config {
+                noise_suppression: Some(NoiseSuppression::default()),
+                ..Default::default()
+            },
+        ];
+        for unset in forcing_configs {
+            let explicit = Config {
+                high_pass_filter: Some(HighPassFilter::default()),
+                ..unset.clone()
+            };
+            let mut unset_apm = AudioProcessing::builder().config(unset).build();
+            let mut explicit_apm = AudioProcessing::builder().config(explicit).build();
+            let stream = StreamConfig::new(48000, 1);
+            let capture = sawtooth_frame(48000, 1);
+            let src: &[&[f32]] = &[&capture];
+
+            for _ in 0..50 {
+                let mut unset_data = vec![0.0f32; capture.len()];
+                let unset_dest: &mut [&mut [f32]] = &mut [&mut unset_data];
+                unset_apm
+                    .process_capture_f32_with_config(src, &stream, &stream, unset_dest)
+                    .unwrap();
+                let mut explicit_data = vec![0.0f32; capture.len()];
+                let explicit_dest: &mut [&mut [f32]] = &mut [&mut explicit_data];
+                explicit_apm
+                    .process_capture_f32_with_config(src, &stream, &stream, explicit_dest)
+                    .unwrap();
+                assert_eq!(unset_data, explicit_data);
+            }
+        }
+    }
+
+    #[test]
     fn all_components_enabled_processes_multiple_frames() {
         let config = Config {
             echo_canceller: Some(EchoCanceller::default()),

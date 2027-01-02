@@ -2,7 +2,20 @@
 
 ## Unreleased
 
-- AEC3: `Filter::startup_linear_estimate_seconds` sets how many seconds of active render the linear filter needs after start before its echo estimate is used. The default, 0.4, keeps the current behaviour. `Filter` gains a public field, so code that builds it as a struct literal without `..Default::default()` needs the new field.
+### Behaviour changes
+
+- High-pass filter: with echo cancellation or noise suppression enabled and `high_pass_filter` unset, the filter they require now runs on the full band, as upstream. It ran only on the lowest split band, so output at 32 and 48 kHz changes and now matches C++. In the 48 kHz echo cancellation comparison the largest difference from C++ drops from 0.16 to 3e-5.
+- AGC2: the RNN voice activity detector smooths its log spectrum as upstream does, letting the smoothing floor fall by 1.5 per band. The floor never fell before, so the cepstral features came out nearly flat and speech probabilities differed from upstream's reference by up to 0.67. They now match it within 1.2e-6. This changes the output whenever `adaptive_digital` or `input_volume_controller` is enabled: with adaptive digital at 16 kHz, the applied gain differed from C++ by up to 0.7 dB.
+- C API: `wap_process_stream_i16` and `wap_process_reverse_stream_i16` count a negative `src_len` or `dest_len` as zero samples, so they return `BadDataLength` where they read it as a huge length before. A stream config with more than 65535 channels returns `BadNumberChannels`, where 65537 channels used to wrap to mono (#79 by offlineartisan).
+- Emulated mic gain: with `capture_level_adjustment.analog_mic_gain_emulation`, a change of the emulated level now counts as an input volume change, as upstream. AGC2 then resets its speech level estimator and saturation protector, and the echo canceller sees an echo path gain change. `set_stream_analog_level()` also clears the previous recommendation, so `recommended_stream_analog_level()` returns the set level until the next frame is processed (#80 by offlineartisan).
+- AEC3 transparent mode: `TransparentModeType::Hmm` now also applies after stereo render is detected, as upstream's field trial does. AEC3 used to fall back to the legacy detector then, so output changes for callers using `Hmm` with stereo render (#81 by offlineartisan).
+- Noise suppression: after `set_capture_output_used(false)`, noise suppression keeps updating its estimates but skips filtering, as upstream. Muted output is no longer filtered, so the first frames after unmuting change. A noise suppressor rebuilt while muted filters again, also as upstream (#82 by offlineartisan).
+- Biquad filters on AArch64 and on x86 built with `fma`: the high-pass filter and the AEC3 decimator now fuse their recursion in the order clang compiles upstream's expression to. Each output waits on two fused operations instead of four, and the full pipeline is 9-16% faster on those targets. The output changes by small rounding amounts and stays about as close to C++ as before (#91).
+
+### Breaking changes
+
+- `sonora-simd`: safe code could reach undefined behaviour in release builds through `SimdBackend` (#68, reported by Vlad George Iftode). The methods that take several slices are now `unsafe fn`, because their slices must have equal lengths; C++ checks that only in debug builds as well. `SimdBackend::Sse2` and `SimdBackend::Avx2` are now `#[non_exhaustive]`, so only `detect_backend()` and `available_backends()` create them, and code outside the crate matches them as `SimdBackend::Avx2 { .. }`. The generated code does not change.
+- AEC3: `Filter::startup_linear_estimate_seconds` sets how many seconds of active render the linear filter needs after start before its echo estimate is used (#60 by zm2231). Upstream has no such setting, and the default, 0.4, is its fixed value. `Filter` gains a public field, so code that builds it as a struct literal without `..Default::default()` needs the new field.
 
 ## 0.3.0
 

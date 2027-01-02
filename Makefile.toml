@@ -121,9 +121,9 @@ description = "Build C++ reference library (release, native CPU)"
 script = '''
 cd cpp
 if [ -d builddir ]; then
-  meson setup builddir --buildtype=release -Dtests=disabled -Dprefix="$(pwd)/install" --libdir=lib -Dc_args=-march=native -Dcpp_args=-march=native --reconfigure
+  meson setup builddir --buildtype=release -Dtests=disabled -Drust-backend=false -Dprefix="$(pwd)/install" --libdir=lib -Dc_args=-march=native -Dcpp_args=-march=native --reconfigure
 else
-  meson setup builddir --buildtype=release -Dtests=disabled -Dprefix="$(pwd)/install" --libdir=lib -Dc_args=-march=native -Dcpp_args=-march=native
+  meson setup builddir --buildtype=release -Dtests=disabled -Drust-backend=false -Dprefix="$(pwd)/install" --libdir=lib -Dc_args=-march=native -Dcpp_args=-march=native
 fi
 ninja -C builddir install
 '''
