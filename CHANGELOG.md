@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
+
+The version is 0.4.0 because of the breaking changes below. `sonora-aec3` and `sonora-agc2` take `SimdBackend` in their public API, so the `sonora-simd` change breaks them too. Code that uses only the `sonora` crate compiles unchanged, though the behaviour changes alter the output for some callers.
+
+### Breaking changes
+
+- `sonora-simd`: safe code could reach undefined behaviour in release builds through `SimdBackend` (#68, reported by Vlad George Iftode). The methods that take several slices are now `unsafe fn`, because their slices must have equal lengths; C++ checks that only in debug builds as well. `SimdBackend::Sse2` and `SimdBackend::Avx2` are now `#[non_exhaustive]`, so only `detect_backend()` and `available_backends()` create them, and code outside the crate matches them as `SimdBackend::Avx2 { .. }`. The generated code does not change.
+- AEC3: `Filter::startup_linear_estimate_seconds` sets how many seconds of active render the linear filter needs after start before its echo estimate is used (#60 by zm2231). Upstream has no such setting, and the default, 0.4, is its fixed value. `Filter` gains a public field, so code that builds it as a struct literal without `..Default::default()` needs the new field.
 
 ### Behaviour changes
 
@@ -11,11 +18,6 @@
 - AEC3 transparent mode: `TransparentModeType::Hmm` now also applies after stereo render is detected, as upstream's field trial does. AEC3 used to fall back to the legacy detector then, so output changes for callers using `Hmm` with stereo render (#81 by offlineartisan).
 - Noise suppression: after `set_capture_output_used(false)`, noise suppression keeps updating its estimates but skips filtering, as upstream. Muted output is no longer filtered, so the first frames after unmuting change. A noise suppressor rebuilt while muted filters again, also as upstream (#82 by offlineartisan).
 - Biquad filters on AArch64 and on x86 built with `fma`: the high-pass filter and the AEC3 decimator now fuse their recursion in the order clang compiles upstream's expression to. Each output waits on two fused operations instead of four, and the full pipeline is 9-16% faster on those targets. The output changes by small rounding amounts and stays about as close to C++ as before (#91).
-
-### Breaking changes
-
-- `sonora-simd`: safe code could reach undefined behaviour in release builds through `SimdBackend` (#68, reported by Vlad George Iftode). The methods that take several slices are now `unsafe fn`, because their slices must have equal lengths; C++ checks that only in debug builds as well. `SimdBackend::Sse2` and `SimdBackend::Avx2` are now `#[non_exhaustive]`, so only `detect_backend()` and `available_backends()` create them, and code outside the crate matches them as `SimdBackend::Avx2 { .. }`. The generated code does not change.
-- AEC3: `Filter::startup_linear_estimate_seconds` sets how many seconds of active render the linear filter needs after start before its echo estimate is used (#60 by zm2231). Upstream has no such setting, and the default, 0.4, is its fixed value. `Filter` gains a public field, so code that builds it as a struct literal without `..Default::default()` needs the new field.
 
 ## 0.3.0
 
