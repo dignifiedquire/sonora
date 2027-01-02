@@ -15,6 +15,7 @@
 ### Breaking changes
 
 - `sonora-simd`: safe code could reach undefined behaviour in release builds through `SimdBackend` (#68, reported by Vlad George Iftode). The methods that take several slices are now `unsafe fn`, because their slices must have equal lengths; C++ checks that only in debug builds as well. `SimdBackend::Sse2` and `SimdBackend::Avx2` are now `#[non_exhaustive]`, so only `detect_backend()` and `available_backends()` create them, and code outside the crate matches them as `SimdBackend::Avx2 { .. }`. The generated code does not change.
+- AEC3: `Filter::startup_linear_estimate_seconds` sets how many seconds of active render the linear filter needs after start before its echo estimate is used (#60 by zm2231). Upstream has no such setting, and the default, 0.4, is its fixed value. `Filter` gains a public field, so code that builds it as a struct literal without `..Default::default()` needs the new field.
 
 ## 0.3.0
 
