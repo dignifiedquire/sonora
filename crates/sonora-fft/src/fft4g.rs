@@ -472,156 +472,164 @@ fn cftbsub<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
 /// # Safety contract
 /// `a.len() >= n >= 16` and `w.len() >= n/4`. All indices stay within bounds.
 fn cft1st<const FMA: bool>(n: usize, a: &mut [f32], w: &[f32]) {
-    // SAFETY: All indices into `a` are in 0..n and all indices into `w` are
-    // in 0..n/4. This is guaranteed by the Ooura algorithm structure and
-    // validated by the test suite.
-    unsafe {
-        let x0r = get(a, 0) + get(a, 2);
-        let x0i = get(a, 1) + get(a, 3);
-        let x1r = get(a, 0) - get(a, 2);
-        let x1i = get(a, 1) - get(a, 3);
-        let x2r = get(a, 4) + get(a, 6);
-        let x2i = get(a, 5) + get(a, 7);
-        let x3r = get(a, 4) - get(a, 6);
-        let x3i = get(a, 5) - get(a, 7);
-        set(a, 0, x0r + x2r);
-        set(a, 1, x0i + x2i);
-        set(a, 4, x0r - x2r);
-        set(a, 5, x0i - x2i);
-        set(a, 2, x1r - x3i);
-        set(a, 3, x1i + x3r);
-        set(a, 6, x1r + x3i);
-        set(a, 7, x1i - x3r);
+    debug_assert_eq!(a.len(), n);
+    debug_assert_eq!(n % 16, 0);
+    let data = a;
+    // SAFETY: cft1st is called only for power-of-two transforms of at least 16 samples.
+    let a = unsafe { data.first_chunk_mut::<16>().unwrap_unchecked() };
+    let x0r = a[0] + a[2];
+    let x0i = a[1] + a[3];
+    let x1r = a[0] - a[2];
+    let x1i = a[1] - a[3];
+    let x2r = a[4] + a[6];
+    let x2i = a[5] + a[7];
+    let x3r = a[4] - a[6];
+    let x3i = a[5] - a[7];
+    a[0] = x0r + x2r;
+    a[1] = x0i + x2i;
+    a[4] = x0r - x2r;
+    a[5] = x0i - x2i;
+    a[2] = x1r - x3i;
+    a[3] = x1i + x3r;
+    a[6] = x1r + x3i;
+    a[7] = x1i - x3r;
 
-        let wk1r = get(w, 2);
-        let x0r = get(a, 8) + get(a, 10);
-        let x0i = get(a, 9) + get(a, 11);
-        let x1r = get(a, 8) - get(a, 10);
-        let x1i = get(a, 9) - get(a, 11);
-        let x2r = get(a, 12) + get(a, 14);
-        let x2i = get(a, 13) + get(a, 15);
-        let x3r = get(a, 12) - get(a, 14);
-        let x3i = get(a, 13) - get(a, 15);
-        set(a, 8, x0r + x2r);
-        set(a, 9, x0i + x2i);
-        set(a, 12, x2i - x0i);
-        set(a, 13, x0r - x2r);
+    // SAFETY: n >= 16 gives at least four twiddle entries.
+    let wk1r = unsafe { get(w, 2) };
+    let x0r = a[8] + a[10];
+    let x0i = a[9] + a[11];
+    let x1r = a[8] - a[10];
+    let x1i = a[9] - a[11];
+    let x2r = a[12] + a[14];
+    let x2i = a[13] + a[15];
+    let x3r = a[12] - a[14];
+    let x3i = a[13] - a[15];
+    a[8] = x0r + x2r;
+    a[9] = x0i + x2i;
+    a[12] = x2i - x0i;
+    a[13] = x0r - x2r;
+    let x0r = x1r - x3i;
+    let x0i = x1i + x3r;
+    a[10] = wk1r * (x0r - x0i);
+    a[11] = wk1r * (x0r + x0i);
+    let x0r = x3i + x1r;
+    let x0i = x3r - x1i;
+    a[14] = wk1r * (x0i - x0r);
+    a[15] = wk1r * (x0i + x0r);
+
+    let mut k1 = 0_usize;
+    let mut j = 16;
+    while j < n {
+        // SAFETY: j and n are multiples of 16, so j + 16 <= n.
+        let a = unsafe {
+            data.get_unchecked_mut(j..)
+                .first_chunk_mut::<16>()
+                .unwrap_unchecked()
+        };
+        k1 += 2;
+        let k2 = 2 * k1;
+        // SAFETY: block b is in 1..n/16. k1 = 2*b, k2 = 4*b,
+        // so all six reads through k2 + 3 are below n/4.
+        let wk2r = unsafe { get(w, k1) };
+        let wk2i = unsafe { get(w, k1 + 1) };
+        let wk1r = unsafe { get(w, k2) };
+        let wk1i = unsafe { get(w, k2 + 1) };
+        let (wk3r, wk3i) = if FMA {
+            (
+                (-2.0 * wk2i).mul_add(wk1i, wk1r),
+                (2.0 * wk2i).mul_add(wk1r, -wk1i),
+            )
+        } else {
+            (wk1r - 2.0 * wk2i * wk1i, 2.0 * wk2i * wk1r - wk1i)
+        };
+
+        let x0r = a[0] + a[2];
+        let x0i = a[1] + a[3];
+        let x1r = a[0] - a[2];
+        let x1i = a[1] - a[3];
+        let x2r = a[4] + a[6];
+        let x2i = a[5] + a[7];
+        let x3r = a[4] - a[6];
+        let x3i = a[5] - a[7];
+        a[0] = x0r + x2r;
+        a[1] = x0i + x2i;
+        let x0r = x0r - x2r;
+        let x0i = x0i - x2i;
+        if FMA {
+            a[4] = wk2r.mul_add(x0r, -wk2i * x0i);
+            a[5] = wk2r.mul_add(x0i, wk2i * x0r);
+        } else {
+            a[4] = wk2r * x0r - wk2i * x0i;
+            a[5] = wk2r * x0i + wk2i * x0r;
+        }
         let x0r = x1r - x3i;
         let x0i = x1i + x3r;
-        set(a, 10, wk1r * (x0r - x0i));
-        set(a, 11, wk1r * (x0r + x0i));
-        let x0r = x3i + x1r;
-        let x0i = x3r - x1i;
-        set(a, 14, wk1r * (x0i - x0r));
-        set(a, 15, wk1r * (x0i + x0r));
-
-        let mut k1 = 0_usize;
-        let mut j = 16;
-        while j < n {
-            k1 += 2;
-            let k2 = 2 * k1;
-            let wk2r = get(w, k1);
-            let wk2i = get(w, k1 + 1);
-            let wk1r = get(w, k2);
-            let wk1i = get(w, k2 + 1);
-            let (wk3r, wk3i) = if FMA {
-                (
-                    (-2.0 * wk2i).mul_add(wk1i, wk1r),
-                    (2.0 * wk2i).mul_add(wk1r, -wk1i),
-                )
-            } else {
-                (wk1r - 2.0 * wk2i * wk1i, 2.0 * wk2i * wk1r - wk1i)
-            };
-
-            let x0r = get(a, j) + get(a, j + 2);
-            let x0i = get(a, j + 1) + get(a, j + 3);
-            let x1r = get(a, j) - get(a, j + 2);
-            let x1i = get(a, j + 1) - get(a, j + 3);
-            let x2r = get(a, j + 4) + get(a, j + 6);
-            let x2i = get(a, j + 5) + get(a, j + 7);
-            let x3r = get(a, j + 4) - get(a, j + 6);
-            let x3i = get(a, j + 5) - get(a, j + 7);
-            set(a, j, x0r + x2r);
-            set(a, j + 1, x0i + x2i);
-            let x0r = x0r - x2r;
-            let x0i = x0i - x2i;
-            if FMA {
-                set(a, j + 4, wk2r.mul_add(x0r, -wk2i * x0i));
-                set(a, j + 5, wk2r.mul_add(x0i, wk2i * x0r));
-            } else {
-                set(a, j + 4, wk2r * x0r - wk2i * x0i);
-                set(a, j + 5, wk2r * x0i + wk2i * x0r);
-            }
-            let x0r = x1r - x3i;
-            let x0i = x1i + x3r;
-            if FMA {
-                set(a, j + 2, wk1r.mul_add(x0r, -wk1i * x0i));
-                set(a, j + 3, wk1r.mul_add(x0i, wk1i * x0r));
-            } else {
-                set(a, j + 2, wk1r * x0r - wk1i * x0i);
-                set(a, j + 3, wk1r * x0i + wk1i * x0r);
-            }
-            let x0r = x1r + x3i;
-            let x0i = x1i - x3r;
-            if FMA {
-                set(a, j + 6, wk3r.mul_add(x0r, -wk3i * x0i));
-                set(a, j + 7, wk3r.mul_add(x0i, wk3i * x0r));
-            } else {
-                set(a, j + 6, wk3r * x0r - wk3i * x0i);
-                set(a, j + 7, wk3r * x0i + wk3i * x0r);
-            }
-
-            let wk1r = get(w, k2 + 2);
-            let wk1i = get(w, k2 + 3);
-            let (wk3r, wk3i) = if FMA {
-                (
-                    (-2.0 * wk2r).mul_add(wk1i, wk1r),
-                    (2.0 * wk2r).mul_add(wk1r, -wk1i),
-                )
-            } else {
-                (wk1r - 2.0 * wk2r * wk1i, 2.0 * wk2r * wk1r - wk1i)
-            };
-
-            let x0r = get(a, j + 8) + get(a, j + 10);
-            let x0i = get(a, j + 9) + get(a, j + 11);
-            let x1r = get(a, j + 8) - get(a, j + 10);
-            let x1i = get(a, j + 9) - get(a, j + 11);
-            let x2r = get(a, j + 12) + get(a, j + 14);
-            let x2i = get(a, j + 13) + get(a, j + 15);
-            let x3r = get(a, j + 12) - get(a, j + 14);
-            let x3i = get(a, j + 13) - get(a, j + 15);
-            set(a, j + 8, x0r + x2r);
-            set(a, j + 9, x0i + x2i);
-            let x0r = x0r - x2r;
-            let x0i = x0i - x2i;
-            if FMA {
-                set(a, j + 12, (-wk2i).mul_add(x0r, -wk2r * x0i));
-                set(a, j + 13, (-wk2i).mul_add(x0i, wk2r * x0r));
-            } else {
-                set(a, j + 12, -wk2i * x0r - wk2r * x0i);
-                set(a, j + 13, -wk2i * x0i + wk2r * x0r);
-            }
-            let x0r = x1r - x3i;
-            let x0i = x1i + x3r;
-            if FMA {
-                set(a, j + 10, wk1r.mul_add(x0r, -wk1i * x0i));
-                set(a, j + 11, wk1r.mul_add(x0i, wk1i * x0r));
-            } else {
-                set(a, j + 10, wk1r * x0r - wk1i * x0i);
-                set(a, j + 11, wk1r * x0i + wk1i * x0r);
-            }
-            let x0r = x1r + x3i;
-            let x0i = x1i - x3r;
-            if FMA {
-                set(a, j + 14, wk3r.mul_add(x0r, -wk3i * x0i));
-                set(a, j + 15, wk3r.mul_add(x0i, wk3i * x0r));
-            } else {
-                set(a, j + 14, wk3r * x0r - wk3i * x0i);
-                set(a, j + 15, wk3r * x0i + wk3i * x0r);
-            }
-
-            j += 16;
+        if FMA {
+            a[2] = wk1r.mul_add(x0r, -wk1i * x0i);
+            a[3] = wk1r.mul_add(x0i, wk1i * x0r);
+        } else {
+            a[2] = wk1r * x0r - wk1i * x0i;
+            a[3] = wk1r * x0i + wk1i * x0r;
         }
+        let x0r = x1r + x3i;
+        let x0i = x1i - x3r;
+        if FMA {
+            a[6] = wk3r.mul_add(x0r, -wk3i * x0i);
+            a[7] = wk3r.mul_add(x0i, wk3i * x0r);
+        } else {
+            a[6] = wk3r * x0r - wk3i * x0i;
+            a[7] = wk3r * x0i + wk3i * x0r;
+        }
+
+        let wk1r = unsafe { get(w, k2 + 2) };
+        let wk1i = unsafe { get(w, k2 + 3) };
+        let (wk3r, wk3i) = if FMA {
+            (
+                (-2.0 * wk2r).mul_add(wk1i, wk1r),
+                (2.0 * wk2r).mul_add(wk1r, -wk1i),
+            )
+        } else {
+            (wk1r - 2.0 * wk2r * wk1i, 2.0 * wk2r * wk1r - wk1i)
+        };
+
+        let x0r = a[8] + a[10];
+        let x0i = a[9] + a[11];
+        let x1r = a[8] - a[10];
+        let x1i = a[9] - a[11];
+        let x2r = a[12] + a[14];
+        let x2i = a[13] + a[15];
+        let x3r = a[12] - a[14];
+        let x3i = a[13] - a[15];
+        a[8] = x0r + x2r;
+        a[9] = x0i + x2i;
+        let x0r = x0r - x2r;
+        let x0i = x0i - x2i;
+        if FMA {
+            a[12] = (-wk2i).mul_add(x0r, -wk2r * x0i);
+            a[13] = (-wk2i).mul_add(x0i, wk2r * x0r);
+        } else {
+            a[12] = -wk2i * x0r - wk2r * x0i;
+            a[13] = -wk2i * x0i + wk2r * x0r;
+        }
+        let x0r = x1r - x3i;
+        let x0i = x1i + x3r;
+        if FMA {
+            a[10] = wk1r.mul_add(x0r, -wk1i * x0i);
+            a[11] = wk1r.mul_add(x0i, wk1i * x0r);
+        } else {
+            a[10] = wk1r * x0r - wk1i * x0i;
+            a[11] = wk1r * x0i + wk1i * x0r;
+        }
+        let x0r = x1r + x3i;
+        let x0i = x1i - x3r;
+        if FMA {
+            a[14] = wk3r.mul_add(x0r, -wk3i * x0i);
+            a[15] = wk3r.mul_add(x0i, wk3i * x0r);
+        } else {
+            a[14] = wk3r * x0r - wk3i * x0i;
+            a[15] = wk3r * x0i + wk3i * x0r;
+        }
+        j += 16;
     }
 }
 
@@ -872,6 +880,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bit_reversal_keeps_real_and_imaginary_parts_together() {
+        for bits in 0..=12 {
+            let n = 2 << bits;
+            let fft = Fft4g::new(n);
+            let mut data: Vec<_> = (0..n).map(|i| i as f32).collect();
+            apply_bitrv2(&fft.bitrv_ip, fft.bitrv_m, fft.bitrv_long, &mut data);
+            for (i, &pair) in data.as_chunks::<2>().0.iter().enumerate() {
+                let reversed = (0..bits).fold(0, |acc, bit| (acc << 1) | ((i >> bit) & 1));
+                assert_eq!(pair, [(2 * reversed) as f32, (2 * reversed + 1) as f32]);
+            }
+        }
+    }
+
+    #[test]
     fn roundtrip_256() {
         let fft = Fft4g::new(256);
         let mut a: Vec<f32> = (0..256).map(|i| (i as f32 * 0.05).sin()).collect();
@@ -892,7 +914,7 @@ mod tests {
 
     #[test]
     fn roundtrip_multiple_sizes() {
-        for &n in &[4, 8, 16, 32, 64, 128, 256, 512] {
+        for &n in &[2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 4096] {
             let fft = Fft4g::new(n);
             let mut a: Vec<f32> = (0..n).map(|i| (i as f32 * 0.1).cos()).collect();
             let original = a.clone();
